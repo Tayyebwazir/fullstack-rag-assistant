@@ -27,6 +27,8 @@ DISTANCE_THRESHOLD = float(os.getenv("DISTANCE_THRESHOLD", "0.30"))
 SEARCH_MODE = os.getenv("SEARCH_MODE", "vector").strip().lower()
 HYBRID_ALPHA = float(os.getenv("HYBRID_ALPHA", "0.50"))
 HYBRID_SCORE_THRESHOLD = float(os.getenv("HYBRID_SCORE_THRESHOLD", "0.0"))
+CHAT_MEMORY_WINDOW = int(os.getenv("CHAT_MEMORY_WINDOW", "6"))
+ENABLE_QUERY_REWRITING = os.getenv("ENABLE_QUERY_REWRITING", "true").strip().lower() in ("1", "true", "yes", "on")
 
 
 

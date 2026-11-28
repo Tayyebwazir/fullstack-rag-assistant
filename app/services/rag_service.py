@@ -1,5 +1,7 @@
 from app.config import (
+    CHAT_MEMORY_WINDOW,
     DISTANCE_THRESHOLD,
+    ENABLE_QUERY_REWRITING,
     GENERATION_MODEL,
     HYBRID_ALPHA,
     HYBRID_SCORE_THRESHOLD,
@@ -7,6 +9,7 @@ from app.config import (
     RETRIEVAL_TOP_K,
     SEARCH_MODE,
 )
+from app.services.chat_memory import chat_memory_store, rewrite_query_with_history
 from app.services.embeddings import embed_query
 from app.services.vector_store import search_chunks
 from app.services.intent import is_conversational_or_greeting
@@ -42,12 +45,19 @@ def prepare_rag_pipeline(
     search_mode: str = SEARCH_MODE,
     alpha: float = HYBRID_ALPHA,
     hybrid_score_threshold: float = HYBRID_SCORE_THRESHOLD,
+    chat_history: list[dict[str, str]] | None = None,
+    enable_query_rewrite: bool = ENABLE_QUERY_REWRITING,
 ) -> dict:
-    """Shared RAG pipeline executing embedding, retrieval (20 chunks), distance filtering,
-    optional Cohere reranking (top 4 chunks), context building, and prompt formatting.
+    """Shared RAG pipeline executing optional query rewriting, embedding, retrieval (20 chunks),
+    distance/hybrid filtering, optional Cohere reranking (top 4 chunks), context building, and prompt formatting.
     Used by /ask, /ask-stream, and evaluation workflows.
     """
-    query_vector = embed_query(question)
+    effective_query = (
+        rewrite_query_with_history(question, chat_history, enabled=enable_query_rewrite)
+        if chat_history
+        else question
+    )
+    query_vector = embed_query(effective_query)
     if (search_mode or "vector").strip().lower() == "hybrid":
         chunks = search_chunks(
             query_vector=query_vector,
@@ -55,7 +65,7 @@ def prepare_rag_pipeline(
             source_filter=source_filter,
             limit=RETRIEVAL_TOP_K,
             distance_threshold=distance_threshold,
-            query_text=question,
+            query_text=effective_query,
             search_mode="hybrid",
             alpha=alpha,
             hybrid_score_threshold=hybrid_score_threshold,
@@ -77,12 +87,14 @@ def prepare_rag_pipeline(
             "context": "",
             "prompt": "",
             "sources": [],
+            "effective_query": effective_query,
+            "rewritten": effective_query != question,
         }
 
     reranked = []
     if use_rerank:
         reranked = rerank_chunks(
-            question=question,
+            question=effective_query,
             chunks=chunks,
             top_k=top_k,
         )
@@ -99,7 +111,7 @@ Context:
 {context}
 
 Question:
-{question}
+{effective_query}
 """
     sources = [
         {
@@ -119,15 +131,33 @@ Question:
         "context": context,
         "prompt": prompt,
         "sources": sources,
+        "effective_query": effective_query,
+        "rewritten": effective_query != question,
     }
+
+
+def _resolve_history(
+    user_id: str | None,
+    tenant_id: str,
+    conversation_id: str | None,
+    chat_history: list[dict[str, str]] | None,
+) -> list[dict[str, str]]:
+    if chat_history is not None:
+        return chat_history[-CHAT_MEMORY_WINDOW:]
+    if user_id:
+        return chat_memory_store.get_history(user_id=user_id, tenant_id=tenant_id, conversation_id=conversation_id)
+    return []
 
 
 def answer_question(
     question: str,
     tenant_id: str,
     source_filter: str | None = None,
+    user_id: str | None = None,
+    conversation_id: str | None = None,
+    chat_history: list[dict[str, str]] | None = None,
 ) -> dict:
-    """Answers a question using the shared RAG pipeline and shared Gemini client."""
+    """Answers a question using the shared RAG pipeline, short-term memory, and shared Gemini client."""
     client = get_gemini_client()
 
     if is_conversational_or_greeting(question):
@@ -136,19 +166,27 @@ def answer_question(
             model=GENERATION_MODEL,
             contents=greeting_prompt,
         )
+        answer_text = resp.text or "Hello! How can I assist you with your documents today?"
+        if user_id:
+            chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, answer_text)
         return {
-            "answer": resp.text or "Hello! How can I assist you with your documents today?",
+            "answer": answer_text,
             "sources": [],
         }
 
+    history = _resolve_history(user_id, tenant_id, conversation_id, chat_history)
     pipeline_result = prepare_rag_pipeline(
         question=question,
         tenant_id=tenant_id,
         source_filter=source_filter,
+        chat_history=history,
     )
     if not pipeline_result["has_chunks"]:
+        fallback_answer = "I could not find relevant information in the ingested document."
+        if user_id:
+            chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, fallback_answer)
         return {
-            "answer": "I could not find relevant information in the ingested document.",
+            "answer": fallback_answer,
             "sources": [],
         }
 
@@ -156,8 +194,11 @@ def answer_question(
         model=GENERATION_MODEL,
         contents=pipeline_result["prompt"],
     )
+    answer_text = response.text or "No answer generated"
+    if user_id:
+        chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, answer_text)
     return {
-        "answer": response.text or "No answer generated",
+        "answer": answer_text,
         "sources": pipeline_result["sources"],
     }
 
@@ -166,8 +207,11 @@ def stream_answer_question(
     question: str,
     tenant_id: str,
     source_filter: str | None = None,
+    user_id: str | None = None,
+    conversation_id: str | None = None,
+    chat_history: list[dict[str, str]] | None = None,
 ):
-    """Streams RAG responses (events) using the shared RAG pipeline."""
+    """Streams RAG responses (events) using the shared RAG pipeline and short-term memory."""
     client = get_gemini_client()
 
     if is_conversational_or_greeting(question):
@@ -177,16 +221,22 @@ def stream_answer_question(
             contents=greeting_prompt,
         )
         yield {"type": "metadata", "chunks": [], "reranked": []}
+        tokens = []
         for chunk in stream:
             if chunk.text:
+                tokens.append(chunk.text)
                 yield {"type": "token", "token": chunk.text}
+        if user_id and tokens:
+            chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, "".join(tokens))
         yield {"type": "done"}
         return
 
+    history = _resolve_history(user_id, tenant_id, conversation_id, chat_history)
     pipeline_result = prepare_rag_pipeline(
         question=question,
         tenant_id=tenant_id,
         source_filter=source_filter,
+        chat_history=history,
     )
 
     yield {
@@ -196,10 +246,13 @@ def stream_answer_question(
     }
 
     if not pipeline_result["has_chunks"]:
+        fallback_answer = "I could not find relevant information in the ingested document."
         yield {
             "type": "token",
-            "token": "I could not find relevant information in the ingested document.",
+            "token": fallback_answer,
         }
+        if user_id:
+            chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, fallback_answer)
         yield {"type": "done"}
         return
 
@@ -207,8 +260,12 @@ def stream_answer_question(
         model=GENERATION_MODEL,
         contents=pipeline_result["prompt"],
     )
+    tokens = []
     for chunk in stream:
         if chunk.text:
+            tokens.append(chunk.text)
             yield {"type": "token", "token": chunk.text}
 
+    if user_id and tokens:
+        chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, "".join(tokens))
     yield {"type": "done"}

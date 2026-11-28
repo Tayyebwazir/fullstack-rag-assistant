@@ -52,6 +52,9 @@ def ask_question(
             request.question,
             tenant_id=authorized_tenant,
             source_filter=request.source_filter,
+            user_id=auth["user"]["uid"],
+            conversation_id=request.conversation_id,
+            chat_history=request.chat_history,
         )
     except Exception as exc:
         logger.error("Error answering question: %s", exc, exc_info=True)
@@ -82,6 +85,9 @@ def ask_question_stream(
                 question=request.question,
                 tenant_id=authorized_tenant,
                 source_filter=request.source_filter,
+                user_id=user.get("uid"),
+                conversation_id=request.conversation_id,
+                chat_history=request.chat_history,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
 

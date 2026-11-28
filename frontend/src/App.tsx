@@ -77,6 +77,27 @@ interface ChatMessage {
   timestamp: string;
 }
 
+interface ChatSession {
+  id: string;
+  title: string;
+  messages: ChatMessage[];
+  createdAt: number;
+}
+
+const createConversationId = (): string => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `conv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+};
+
+const createChatSession = (title = 'New Chat'): ChatSession => ({
+  id: createConversationId(),
+  title,
+  messages: [],
+  createdAt: Date.now(),
+});
+
 export default function App() {
   // Authentication & Profile
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -87,8 +108,45 @@ export default function App() {
   // Navigation & View
   const [activeTab, setActiveTab] = useState<'chat' | 'documents'>('chat');
 
-  // Chat & Q&A
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // Chat & Q&A (isolated per conversation_id)
+  const [conversations, setConversations] = useState<ChatSession[]>(() => [createChatSession()]);
+  const [activeConversationId, setActiveConversationId] = useState<string>(() => '');
+  const currentConversation = conversations.find((c) => c.id === activeConversationId) || conversations[0];
+  const currentConversationId = currentConversation?.id || '';
+  const messages = currentConversation?.messages || [];
+
+  const updateConversationMessages = (
+    targetId: string,
+    updater: (prev: ChatMessage[]) => ChatMessage[],
+    titleCandidate?: string
+  ) => {
+    setConversations((prev) =>
+      prev.map((conv) => {
+        if (conv.id !== targetId) return conv;
+        const nextMessages = updater(conv.messages);
+        const nextTitle =
+          conv.title === 'New Chat' && titleCandidate
+            ? titleCandidate.slice(0, 36) + (titleCandidate.length > 36 ? '...' : '')
+            : conv.title;
+        return { ...conv, title: nextTitle, messages: nextMessages };
+      })
+    );
+  };
+
+  const handleNewChat = () => {
+    const fresh = createChatSession();
+    setConversations((prev) => [fresh, ...prev]);
+    setActiveConversationId(fresh.id);
+    setActiveSelectedChunk(null);
+    setActiveTab('chat');
+  };
+
+  const handleSelectConversation = (convId: string) => {
+    setActiveConversationId(convId);
+    setActiveSelectedChunk(null);
+    setActiveTab('chat');
+  };
+
   const [question, setQuestion] = useState('');
   const [isAsking, setIsAsking] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -117,7 +175,15 @@ export default function App() {
   // Listen to Auth State
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (usr) => {
-      setCurrentUser(usr);
+      setCurrentUser((prev) => {
+        if (prev?.uid !== usr?.uid) {
+          const fresh = createChatSession();
+          setConversations([fresh]);
+          setActiveConversationId(fresh.id);
+          setActiveSelectedChunk(null);
+        }
+        return usr;
+      });
       setAuthLoading(false);
     });
     return () => unsubscribe();
@@ -378,6 +444,7 @@ export default function App() {
     const q = customPrompt || question;
     if (!q.trim() || !currentUser || isAsking) return;
 
+    const targetConvId = currentConversationId || createConversationId();
     const studentMsg: ChatMessage = {
       id: String(Date.now()),
       sender: 'student',
@@ -385,7 +452,7 @@ export default function App() {
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
-    setMessages((prev) => [...prev, studentMsg]);
+    updateConversationMessages(targetConvId, (prev) => [...prev, studentMsg], q.trim());
     setQuestion('');
     setIsAsking(true);
 
@@ -400,6 +467,7 @@ export default function App() {
         body: JSON.stringify({
           question: q.trim(),
           source_filter: selectedSourceFilter === 'all' ? null : selectedSourceFilter,
+          conversation_id: targetConvId,
         }),
       });
 
@@ -413,7 +481,7 @@ export default function App() {
           sources: retrievedSources,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         };
-        setMessages((prev) => [...prev, aiMsg]);
+        updateConversationMessages(targetConvId, (prev) => [...prev, aiMsg]);
         if (retrievedSources.length > 0) {
           setActiveSelectedChunk(retrievedSources[0]);
         }
@@ -424,7 +492,7 @@ export default function App() {
           text: `⚠️ **Error:** ${data.detail || 'Could not retrieve answer. Please make sure documents are uploaded and indexed.'}`,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         };
-        setMessages((prev) => [...prev, errorMsgText]);
+        updateConversationMessages(targetConvId, (prev) => [...prev, errorMsgText]);
       }
     } catch (err: any) {
       const errorMsgText: ChatMessage = {
@@ -433,7 +501,7 @@ export default function App() {
         text: `⚠️ **Connection Error:** Could not connect to backend server.`,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
-      setMessages((prev) => [...prev, errorMsgText]);
+      updateConversationMessages(targetConvId, (prev) => [...prev, errorMsgText]);
     } finally {
       setIsAsking(false);
     }
@@ -625,7 +693,7 @@ export default function App() {
         >
           {/* New Chat Button */}
           <button
-            onClick={() => setMessages([])}
+            onClick={handleNewChat}
             style={{
               width: '100%',
               display: 'flex',
@@ -641,11 +709,48 @@ export default function App() {
               fontSize: '13px',
               cursor: 'pointer',
               boxShadow: '0 4px 12px rgba(99, 102, 241, 0.25)',
-              marginBottom: '18px',
+              marginBottom: '14px',
             }}
           >
             <Plus size={16} /> New Chat
           </button>
+
+          {/* Recent Chats Switcher (isolated by conversation_id) */}
+          {conversations.length > 1 && (
+            <div style={{ marginBottom: '14px' }}>
+              <span style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '6px' }}>
+                Chats ({conversations.length})
+              </span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '132px', overflowY: 'auto' }}>
+                {conversations.map((conv) => {
+                  const isActive = conv.id === currentConversationId;
+                  return (
+                    <button
+                      key={conv.id}
+                      onClick={() => handleSelectConversation(conv.id)}
+                      style={{
+                        textAlign: 'left',
+                        padding: '6px 10px',
+                        borderRadius: '7px',
+                        border: isActive ? '1px solid #6366F1' : '1px solid transparent',
+                        background: isActive ? 'rgba(99, 102, 241, 0.16)' : 'rgba(30, 41, 59, 0.45)',
+                        color: isActive ? '#E2E8F0' : '#94A3B8',
+                        fontSize: '12px',
+                        fontWeight: isActive ? 600 : 400,
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                      title={conv.title}
+                    >
+                      {conv.title}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Upload Button Shortcut */}
           <input

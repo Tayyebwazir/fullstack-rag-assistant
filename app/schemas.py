@@ -8,6 +8,8 @@ class QuestionRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     source_filter: str | None = Field(default=None, description="Optional document filter")
     tenant_id: str | None = Field(default=None, description="Optional target tenant ID to verify access")
+    conversation_id: str | None = Field(default=None, max_length=128, description="Optional conversation ID for short-term chat memory")
+    chat_history: list[dict[str, str]] | None = Field(default=None, description="Optional recent conversation messages")
 
 
 class DocIdRequest(BaseModel):
