@@ -32,6 +32,7 @@ from app.config import (
     CHUNK_OVERLAP,
     CHUNK_SIZE,
     COHERE_API_KEY,
+    COLLECTION_NAME,
     DISTANCE_THRESHOLD,
     HYBRID_ALPHA,
     HYBRID_SCORE_THRESHOLD,
@@ -49,6 +50,7 @@ from app.services.reranker import rerank_chunks
 from app.services.vector_store import (
     close_weaviate_client,
     get_tenant_documents_summary,
+    get_weaviate_client,
     get_weaviate_tenants,
     ingest_chunks,
 )
@@ -59,6 +61,12 @@ from app.services.vector_store import (
 DEFAULT_DATASET_PATH = BASE_DIR / "eval_dataset_harder.json"
 COMPARISON_THRESHOLDS = [0.20, 0.30, 0.40]
 HYBRID_ALPHAS = [0.25, 0.50, 0.75]
+CHUNKING_CONFIGS = [
+    ("fixed", 500, 100),
+    ("recursive", 800, 100),
+    ("recursive", 1000, 100),
+    ("recursive", 1200, 100),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -771,13 +779,174 @@ def run_hybrid_comparison(
     return results
 
 
+def _load_source_documents_for_chunking(source_tenant_id: str) -> dict[str, list[dict]]:
+    """Loads raw pages for every document in source_tenant_id (read-only) for isolated chunking experiments."""
+    docs: dict[str, list[dict]] = {}
+    if PDF_PATH.exists():
+        docs[PDF_PATH.name] = load_pdf(PDF_PATH)
+
+    client = get_weaviate_client()
+    if client.collections.exists(COLLECTION_NAME):
+        tcol = client.collections.get(COLLECTION_NAME).with_tenant(source_tenant_id)
+        objs = tcol.query.fetch_objects(limit=1000).objects
+        by_source: dict[str, dict[int, list[tuple[int, str]]]] = {}
+        for o in objs:
+            src = o.properties.get("source")
+            if not src or src in docs:
+                continue
+            page = int(o.properties.get("page", 1))
+            cidx = int(o.properties.get("chunk_index", 0))
+            content = o.properties.get("content", "")
+            by_source.setdefault(src, {}).setdefault(page, []).append((cidx, content))
+
+        for src, page_map in by_source.items():
+            pages = []
+            for page_num in sorted(page_map):
+                ordered = [txt for _, txt in sorted(page_map[page_num])]
+                merged = ordered[0] if ordered else ""
+                for nxt in ordered[1:]:
+                    # Remove up to 120 chars of overlap if present
+                    overlap_found = False
+                    for k in range(min(120, len(merged), len(nxt)), 15, -1):
+                        if merged.endswith(nxt[:k]):
+                            merged += nxt[k:]
+                            overlap_found = True
+                            break
+                    if not overlap_found:
+                        merged += " " + nxt
+                pages.append({"page": page_num, "text": merged})
+            docs[src] = pages
+
+    return docs
+
+
+def run_chunking_comparison(
+    source_tenant_id: str,
+    eval_set: list[dict],
+    top_k: int = RERANK_TOP_K,
+    distance_threshold: float = 0.40,
+    search_mode: str = "hybrid",
+    alpha: float = 0.50,
+    use_rerank: bool = True,
+    test_tenant_id: str | None = None,
+) -> list[dict]:
+    """Evaluates baseline (500 fixed) vs recursive (800, 1000, 1200) in isolated Weaviate test tenants."""
+    from app.services.vector_store import delete_tenant_document
+
+    docs = _load_source_documents_for_chunking(source_tenant_id)
+    print(f"\n{'=' * 115}", flush=True)
+    print(" CHUNKING EXPERIMENTS — ISOLATED WEAVIATE BENCHMARK", flush=True)
+    print(f" Source Docs: {list(docs.keys())} | Dataset: {len(eval_set)} Qs", flush=True)
+    print(f" Retrieval: mode={search_mode} alpha={alpha:.2f} max_dist={distance_threshold:.2f} rerank={'ON' if use_rerank else 'OFF'} top_k={top_k}", flush=True)
+    print(f"{'=' * 115}\n", flush=True)
+
+    results = []
+
+    # Resolve isolated test tenant: explicit, or empty existing tenant on sandbox limit
+    reusable_empty_tenant = test_tenant_id
+    if not reusable_empty_tenant:
+        for t in get_weaviate_tenants():
+            if t != source_tenant_id and len(get_tenant_documents_summary(t)) == 0:
+                reusable_empty_tenant = t
+                break
+
+    sandbox_limit_hit = False
+    for strategy, chunk_size, overlap in CHUNKING_CONFIGS:
+        client = get_weaviate_client()
+        collection = client.collections.get(COLLECTION_NAME) if client.collections.exists(COLLECTION_NAME) else None
+
+        created_temp = False
+        if test_tenant_id:
+            test_tenant = test_tenant_id
+        elif sandbox_limit_hit and reusable_empty_tenant:
+            test_tenant = reusable_empty_tenant
+        else:
+            test_tenant = f"eval-chunk-{strategy}-{chunk_size}"
+            if collection is not None:
+                try:
+                    from weaviate.classes.tenants import Tenant
+                    if test_tenant not in get_weaviate_tenants():
+                        collection.tenants.create([Tenant(name=test_tenant)])
+                        created_temp = True
+                except Exception as exc:
+                    if "USAGE_LIMIT_EXCEEDED" in str(exc) and reusable_empty_tenant:
+                        sandbox_limit_hit = True
+                        test_tenant = reusable_empty_tenant
+                        print(f"  [!] Sandbox 3-tenant limit reached; reusing empty isolated tenant '{test_tenant}'", flush=True)
+                    else:
+                        raise
+
+        print(f"\n--- Chunking Config: strategy={strategy} | size={chunk_size} | overlap={overlap} | tenant={test_tenant} ---", flush=True)
+
+        total_chunks = 0
+        try:
+            for doc_name, pages in docs.items():
+                chunks = chunk_pages(pages, chunk_size=chunk_size, overlap=overlap, strategy=strategy)
+                vectors = embed_documents([c["content"] for c in chunks])
+                ingested = ingest_chunks(
+                    chunks=chunks,
+                    source=doc_name,
+                    vectors=vectors,
+                    tenant_id=test_tenant,
+                )
+                total_chunks += ingested
+                print(f"  [+] Ingested {ingested} chunks for '{doc_name}' into '{test_tenant}'", flush=True)
+
+            res = evaluate_single_configuration(
+                tenant_id=test_tenant,
+                eval_set=eval_set,
+                distance_threshold=distance_threshold,
+                use_rerank=use_rerank,
+                top_k=top_k,
+                verbose=True,
+                print_summary=False,
+                search_mode=search_mode,
+                alpha=alpha,
+            )
+            res["chunk_strategy"] = strategy
+            res["chunk_size"] = chunk_size
+            res["chunk_overlap"] = overlap
+            res["chunk_count"] = total_chunks
+            results.append(res)
+        finally:
+            if created_temp and collection is not None:
+                try:
+                    collection.tenants.remove([test_tenant])
+                    print(f"  [x] Cleaned up isolated test tenant '{test_tenant}'", flush=True)
+                except Exception as exc:
+                    print(f"  [!] Cleanup note for '{test_tenant}': {exc}", flush=True)
+            else:
+                for doc_name in docs:
+                    try:
+                        delete_tenant_document(doc_name, test_tenant)
+                    except Exception:
+                        pass
+                print(f"  [x] Cleaned up test chunks in '{test_tenant}'", flush=True)
+
+    print("\n" + "=" * 118)
+    print(" CHUNKING EXPERIMENTS — COMPARISON TABLE")
+    print("=" * 118)
+    print("| Strategy  | Size | Overlap | Chunks | Hit@1 | Hit@4 | MRR   | OOS Reject | Evidence | Avg Latency |")
+    print("|-----------|------|---------|--------|-------|-------|-------|------------|----------|-------------|")
+    for r in results:
+        ev = f"{r['complete_evidence_rate']:.1f}%" if r["complete_evidence_rate"] is not None else "N/A"
+        lat = f"{r['avg_latency_ms']:.0f}ms" if r["avg_latency_ms"] is not None else "N/A"
+        print(
+            f"| {r['chunk_strategy']:9s} | {r['chunk_size']:4d} | {r['chunk_overlap']:7d} | {r['chunk_count']:6d} "
+            f"| {r['hit_at_1']:5.1f}% | {r['hit_at_4']:5.1f}% | {r['mrr']:.3f} "
+            f"| {r['rejection_rate']:9.1f}% | {ev:8s} | {lat:11s} |"
+        )
+    print("=" * 118 + "\n")
+    return results
+
+
 # ---------------------------------------------------------------------------
 # CLI Entry Point
 # ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Harder RAG Evaluation — doc+page+keyword hit detection, 6-config & hybrid comparison"
+        description="Harder RAG Evaluation — doc+page+keyword hit detection, 6-config, hybrid & chunking comparison"
     )
     parser.add_argument("--tenant", type=str, default=None, help="Weaviate tenant ID")
     parser.add_argument(
@@ -805,6 +974,10 @@ def main():
         "--compare-hybrid", action="store_true",
         help="Compare vector-only (0.30, 0.40) vs hybrid (alpha 0.25, 0.50, 0.75) with rerank OFF/ON"
     )
+    parser.add_argument(
+        "--compare-chunking", action="store_true",
+        help="Compare chunking strategies (500 fixed vs 800/1000/1200 recursive) in isolated test tenants"
+    )
     parser.add_argument("--ingest", action="store_true", help="Force re-ingest PDF before evaluation")
     parser.add_argument(
         "--dataset", type=str, default=str(DEFAULT_DATASET_PATH),
@@ -827,7 +1000,17 @@ def main():
         ensure_document_ingested(tenant_id=tenant, pdf_file=PDF_PATH)
 
     try:
-        if args.compare_hybrid:
+        if args.compare_chunking:
+            run_chunking_comparison(
+                source_tenant_id=tenant,
+                eval_set=eval_set,
+                top_k=args.top_k,
+                distance_threshold=args.threshold if args.threshold != DISTANCE_THRESHOLD else 0.40,
+                search_mode=args.search_mode if args.search_mode != SEARCH_MODE else "hybrid",
+                alpha=args.alpha,
+                use_rerank=args.rerank,
+            )
+        elif args.compare_hybrid:
             run_hybrid_comparison(
                 tenant_id=tenant,
                 eval_set=eval_set,

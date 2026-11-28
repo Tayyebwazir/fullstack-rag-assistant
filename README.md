@@ -148,6 +148,34 @@ pytest tests/ -v
 
 ---
 
+### 5. Chunking Experiments (Baseline 500 vs Recursive 800 / 1000 / 1200)
+
+To evaluate whether larger, sentence-aware chunks improve retrieval accuracy and multi-hop evidence coverage, we implemented recursive boundary splitting (paragraph $\rightarrow$ newline $\rightarrow$ sentence $\rightarrow$ word) in `app/services/chunker.py` and benchmarked **4 chunking configurations** in isolated Weaviate test storage (without modifying production tenant data).
+
+- **Dataset**: `eval_dataset_harder.json` (36 questions: 29 in-scope across `Attention is all you need.pdf`, `Machine-learning-Notes-5.webp`, and `images.png` + 7 out-of-scope)
+- **Retrieval Settings (held constant)**: `search_mode=hybrid`, `alpha=0.50`, `max_vector_distance=0.40`, `RETRIEVAL_TOP_K=20`, Cohere `rerank-english-v3.0` (`RERANK_TOP_K=4`), `overlap=100`
+
+| Strategy | Chunk Size | Overlap | Total Chunks | Hit@1 | Hit@4 | MRR | OOS Rejection | Complete Evidence | Avg Latency |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **fixed (baseline)** | **500** | **100** | **106** | **93.1%** | **100.0%** | **0.966** | **100.0%** | **60.0%** | 2281 ms |
+| recursive | 800 | 100 | 62 | 93.1% | 100.0% | 0.960 | 100.0% | 40.0% | **1543 ms** |
+| recursive | 1000 | 100 | 50 | 93.1% | 96.6% | 0.948 | 100.0% | 40.0% | 1596 ms |
+| recursive | 1200 | 100 | 41 | 93.1% | 100.0% | 0.951 | 100.0% | 40.0% | 1741 ms |
+
+#### Selected Configuration & Rationale
+
+- **Selected Configuration**: **Baseline `500` characters (`fixed`, `overlap=100`)** for maximum retrieval accuracy and multi-hop coverage (with **`800` `recursive`** as the best efficiency alternative).
+- **Why `500` (`fixed`) was chosen**:
+  1. **Highest MRR & Multi-Hop Evidence**: Achieved the best MRR (**`0.966`**), **`100.0%` Hit@4**, **`100.0%` OOS rejection**, and **`60.0%` Complete Evidence Retrieval** (vs. `40.0%` for all larger recursive sizes).
+  2. **Focused Embeddings**: Smaller 500-character chunks keep dense equations, tables, and prose concepts separated, allowing top-4 retrieval to pull distinct pages for multi-hop/multi-page questions rather than saturating top-4 with chunks from a single page.
+- **Why `800` (`recursive`) is the runner-up**: It matches `500` on Hit@1 (`93.1%`), Hit@4 (`100.0%`), and OOS rejection (`100.0%`) while cutting total chunks by **41.5%** (`62` vs `106`) and reducing average latency by **~32%** (`1543 ms` vs `2281 ms`), at the cost of `-0.006` MRR and `-20.0pp` multi-hop evidence (`40.0%`).
+- **Command to reproduce**:
+  ```bash
+  python evaluate_rag_harder.py --compare-chunking --rerank
+  ```
+
+---
+
 ## ⚠️ Known Limitations
 
 - **Weaviate Cloud Sandbox Limits**: Free-tier Weaviate Cloud sandboxes restrict the number of active tenants (typically 3 active tenants) and expire after 14 days without an upgraded cluster plan.
