@@ -28,6 +28,8 @@ import {
   Layers,
   ChevronRight,
   ExternalLink,
+  ThumbsUp,
+  ThumbsDown,
   Lock,
   Printer,
   Eye,
@@ -74,6 +76,8 @@ interface ChatMessage {
   sender: 'student' | 'ai';
   text: string;
   sources?: Chunk[];
+  answerId?: string;
+  feedback?: 'up' | 'down' | null;
   timestamp: string;
 }
 
@@ -269,9 +273,9 @@ export default function App() {
       }
 
       const docId = uploadData.document?.doc_id;
-      setUploadStatus(`Running OCR & Embedding into Tenant Shard...`);
+      setUploadStatus(`Queueing ${file.name} for background processing...`);
 
-      // Trigger automatic chunking, PaddleOCR & vector ingestion
+      // Trigger asynchronous background ingestion (returns 202 Accepted with job_id)
       const ingestRes = await fetch(`${API_BASE}/documents/ingest`, {
         method: 'POST',
         headers: {
@@ -286,14 +290,45 @@ export default function App() {
         throw new Error(ingestData.detail || 'Ingestion failed');
       }
 
-      setUploadStatus(`✓ Ready! Ingested ${ingestData.chunks_ingested} chunks.`);
-      if (ingestData.extracted_text) {
-        const docInfo = { filename: file.name, text: ingestData.extracted_text };
+      let finalJobData = ingestData;
+      const jobId = ingestData.job_id;
+      if (jobId && ingestData.job_status !== 'completed') {
+        const maxPolls = 120; // up to 3 minutes at 1.5s interval
+        for (let attempt = 0; attempt < maxPolls; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          const freshToken = await currentUser.getIdToken();
+          const statusRes = await fetch(`${API_BASE}/documents/jobs/${jobId}`, {
+            headers: { Authorization: `Bearer ${freshToken}` },
+          });
+          if (!statusRes.ok) {
+            const errBody = await statusRes.json().catch(() => ({}));
+            throw new Error(errBody.detail || 'Failed to check ingestion status');
+          }
+          const jobStatus = await statusRes.json();
+          finalJobData = jobStatus;
+
+          if (jobStatus.status === 'completed') {
+            break;
+          }
+          if (jobStatus.status === 'failed') {
+            throw new Error(jobStatus.error_message || 'Background ingestion failed');
+          }
+          const pct = typeof jobStatus.progress === 'number' ? ` (${jobStatus.progress}%)` : '';
+          setUploadStatus(`⏳ ${jobStatus.stage || 'Processing'}${pct}...`);
+        }
+        if (finalJobData.status !== 'completed') {
+          throw new Error('Ingestion is still running in the background. Please refresh Documents shortly.');
+        }
+      }
+
+      setUploadStatus(`✓ Ready! Ingested ${finalJobData.chunks_ingested} chunks.`);
+      if (finalJobData.extracted_text) {
+        const docInfo = { filename: file.name, text: finalJobData.extracted_text };
         setLastExtractedDoc(docInfo);
         setExtractedTextModal({
           isOpen: true,
           filename: file.name,
-          text: ingestData.extracted_text,
+          text: finalJobData.extracted_text,
           loading: false,
         });
       }
@@ -479,6 +514,8 @@ export default function App() {
           sender: 'ai',
           text: data.answer || 'No response generated.',
           sources: retrievedSources,
+          answerId: data.answer_id,
+          feedback: null,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         };
         updateConversationMessages(targetConvId, (prev) => [...prev, aiMsg]);
@@ -511,6 +548,29 @@ export default function App() {
     navigator.clipboard.writeText(text);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
+  };
+
+  const handleFeedback = async (msgId: string, answerId: string, rating: 'up' | 'down') => {
+    if (!currentUser || !answerId) return;
+    const targetConvId = currentConversationId;
+    try {
+      const token = await currentUser.getIdToken();
+      const res = await fetch(`${API_BASE}/feedback`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ answer_id: answerId, rating }),
+      });
+      if (res.ok || res.status === 409) {
+        updateConversationMessages(targetConvId, (prev) =>
+          prev.map((m) => (m.id === msgId ? { ...m, feedback: rating } : m))
+        );
+      }
+    } catch (err) {
+      console.error('Feedback error:', err);
+    }
   };
 
   // Auth Loading Screen
@@ -1204,9 +1264,53 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* Copy Button */}
+                      {/* Feedback & Copy Buttons */}
                       {msg.sender === 'ai' && (
-                        <div style={{ marginTop: '8px', display: 'flex', justifyContent: 'flex-end' }}>
+                        <div style={{ marginTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                            {msg.answerId && (
+                              <>
+                                <button
+                                  onClick={() => !msg.feedback && handleFeedback(msg.id, msg.answerId!, 'up')}
+                                  disabled={Boolean(msg.feedback)}
+                                  title="Helpful answer"
+                                  style={{
+                                    background: msg.feedback === 'up' ? 'rgba(16, 185, 129, 0.15)' : 'transparent',
+                                    border: 'none',
+                                    borderRadius: '6px',
+                                    padding: '3px 6px',
+                                    color: msg.feedback === 'up' ? '#10B981' : '#64748B',
+                                    cursor: msg.feedback ? 'default' : 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '3px',
+                                    fontSize: '11px',
+                                  }}
+                                >
+                                  <ThumbsUp size={12} />
+                                </button>
+                                <button
+                                  onClick={() => !msg.feedback && handleFeedback(msg.id, msg.answerId!, 'down')}
+                                  disabled={Boolean(msg.feedback)}
+                                  title="Needs improvement"
+                                  style={{
+                                    background: msg.feedback === 'down' ? 'rgba(239, 68, 68, 0.15)' : 'transparent',
+                                    border: 'none',
+                                    borderRadius: '6px',
+                                    padding: '3px 6px',
+                                    color: msg.feedback === 'down' ? '#EF4444' : '#64748B',
+                                    cursor: msg.feedback ? 'default' : 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '3px',
+                                    fontSize: '11px',
+                                  }}
+                                >
+                                  <ThumbsDown size={12} />
+                                </button>
+                              </>
+                            )}
+                          </div>
                           <button
                             onClick={() => copyToClipboard(msg.text, msg.id)}
                             style={{

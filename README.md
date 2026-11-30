@@ -179,7 +179,7 @@ To evaluate whether larger, sentence-aware chunks improve retrieval accuracy and
 ## ⚠️ Known Limitations
 
 - **Weaviate Cloud Sandbox Limits**: Free-tier Weaviate Cloud sandboxes restrict the number of active tenants (typically 3 active tenants) and expire after 14 days without an upgraded cluster plan.
-- **Synchronous Ingestion Pipeline**: PDF text extraction, chunking, and embedding generation currently execute synchronously during the ingestion request. Very large files or batch uploads may experience high response latency without an asynchronous task queue (e.g., Celery, RQ, or Cloud Tasks).
+- **Background Ingestion Pipeline (FastAPI `BackgroundTasks`)**: Document OCR, text extraction, chunking, embedding generation, and Weaviate storage execute asynchronously in background worker threads (`MAX_CONCURRENT_INGESTIONS=2`). `POST /documents/ingest` and `POST /ingest` return `HTTP 202 Accepted` immediately with a `job_id`, while clients poll `GET /documents/jobs/{job_id}` for `pending` / `processing` / `completed` / `failed` status updates. No external Redis or Celery broker is required.
 - **Rate Limit Storage**: Ingestion rate limits are persisted using a file-backed JSON store (`rate_limits.json`). For horizontally scaled multi-worker or containerized deployments, a distributed database or memory store (such as Redis or Firestore) is recommended.
 - **In-Memory Query Vector Caching**: Frequently searched query vectors are cached in-process to optimize latency and quota usage, but cache contents reset upon application process restarts.
 

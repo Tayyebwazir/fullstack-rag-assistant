@@ -171,7 +171,9 @@ class TestEndpointRateLimitIntegration:
 
         assert mock_create.call_count == 1
 
-    def test_ingest_rate_limit_enforced_before_processing(self, monkeypatch):
+    def test_ingest_rate_limit_enforced_before_processing(self, monkeypatch, tmp_path):
+        from app.services import job_store
+        monkeypatch.setattr(job_store, "JOB_STORE_PATH", tmp_path / "jobs.json")
         monkeypatch.setattr(rate_limiter, "INGEST_RATE_LIMIT", 1)
         monkeypatch.setattr(rate_limiter, "INGEST_RATE_WINDOW_SECONDS", 3600)
 
@@ -182,7 +184,7 @@ class TestEndpointRateLimitIntegration:
              patch("app.routers.documents.get_authorized_document", return_value={"doc_id": "d1", "status": "completed", "chunk_count": 5, "file_path": __file__}) as mock_doc:
             with TestClient(app) as client:
                 r1 = client.post("/documents/ingest", json={"doc_id": "d1"})
-                assert r1.status_code == 200
+                assert r1.status_code == 202
                 r2 = client.post("/ingest", json={"doc_id": "d1"})
                 assert r2.status_code == 429
                 assert "Retry-After" in r2.headers

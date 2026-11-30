@@ -1,5 +1,6 @@
 """Shared Pydantic request schemas for the Multi-Tenant RAG Assistant API."""
 
+from typing import Literal
 from pydantic import BaseModel, Field
 
 class QuestionRequest(BaseModel):
@@ -17,3 +18,11 @@ class DocIdRequest(BaseModel):
 
     doc_id: str
     tenant_id: str | None = Field(default=None, description="Optional target tenant ID to verify access")
+
+
+class FeedbackRequest(BaseModel):
+    """Payload for submitting user feedback on a generated RAG answer."""
+
+    answer_id: str = Field(min_length=1, max_length=128)
+    rating: Literal["up", "down"]
+    comment: str | None = Field(default=None, max_length=1000)

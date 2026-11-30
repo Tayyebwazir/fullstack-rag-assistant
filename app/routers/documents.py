@@ -10,7 +10,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 
 from app.config import (
     BASE_DIR,
@@ -23,6 +23,13 @@ from app.services.rate_limiter import (
     RATE_LIMIT_STORE,
     check_ingest_rate_limit,
     check_upload_rate_limit,
+)
+from app.services.background_ingestion import run_background_ingestion
+from app.services.job_store import (
+    create_job,
+    get_active_job_for_doc,
+    get_job,
+    update_job,
 )
 from app.dependencies import (
     get_authorized_document,
@@ -189,12 +196,13 @@ def _compute_file_hash(file_path: Path) -> str:
     return sha256.hexdigest()
 
 
-@router.post("/ingest")
+@router.post("/ingest", status_code=202)
 def ingest_document(
     req: DocIdRequest,
+    background_tasks: BackgroundTasks,
     auth: dict = Depends(require_tenant_permission("INGEST")),
 ):
-    """Securely chunks, embeds, and ingests a document with rate limiting and duplicate detection."""
+    """Queues document OCR, chunking, embedding, and Weaviate storage in FastAPI BackgroundTasks and returns 202 Accepted."""
     user = auth["user"]
     uid = user.get("uid")
     authorized_tenant = auth["tenant_id"]
@@ -215,134 +223,110 @@ def ingest_document(
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Underlying document file not found on server.")
 
-    # 4. Duplicate PDF detection using content hash across the tenant
-    file_hash = _compute_file_hash(file_path)
+    filename = doc.get("filename", file_path.name)
 
-    # Check A: Has THIS exact doc record already been completed?
+    # 4. Duplicate-ingestion prevention: already completed
     if doc.get("status") == "completed" and doc.get("chunk_count", 0) > 0:
-        return {
-            "status": "success",
-            "message": f"Document '{doc.get('filename')}' is already ingested with {doc.get('chunk_count')} chunks. Duplicate processing skipped.",
-            "chunks_ingested": doc.get("chunk_count", 0),
-            "document": doc,
-            "filename": doc.get("filename", file_path.name),
-            "skipped_duplicate": True,
-        }
-
-    # Check B: Has ANY document in this tenant already been ingested with the same content hash or filename+size?
-    tenant_docs = get_tenant_documents(authorized_tenant)
-    for existing_doc in tenant_docs:
-        if (
-            existing_doc.get("doc_id") != req.doc_id
-            and existing_doc.get("status") == "completed"
-            and existing_doc.get("chunk_count", 0) > 0
-            and (
-                existing_doc.get("content_hash") == file_hash
-                or (
-                    existing_doc.get("filename") == doc.get("filename")
-                    and existing_doc.get("file_size") == doc.get("file_size")
-                )
-            )
-        ):
-            # Same content already exists in tenant's Weaviate shard! Link count to avoid duplicate API calls
-            existing_chunks = existing_doc.get("chunk_count", 0)
-            updated_doc = update_document_record(
-                req.doc_id,
-                {
-                    "status": "completed",
-                    "chunk_count": existing_chunks,
-                    "content_hash": file_hash,
-                    "error_message": None,
-                    "updated_timestamp": datetime.now(timezone.utc).isoformat(),
-                },
-                user.get("id_token"),
-            )
-            return {
-                "status": "success",
-                "message": f"Duplicate document detected! '{doc.get('filename')}' matches previously ingested '{existing_doc.get('filename')}' ({existing_chunks} chunks already in shard). Re-ingestion skipped.",
-                "chunks_ingested": existing_chunks,
-                "document": updated_doc or doc,
-                "filename": doc.get("filename", file_path.name),
-                "skipped_duplicate": True,
-            }
-
-    update_document_record(req.doc_id, {"status": "processing", "error_message": None}, user.get("id_token"))
-
-    try:
-        # 5. Extract pages & enforce page-count limit (safeguard against excessive Gemini costs)
-        pages = load_document(file_path)
-        if len(pages) > MAX_PDF_PAGES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Document exceeds maximum limit of {MAX_PDF_PAGES} pages (uploaded: {len(pages)} pages).",
-            )
-
-        chunks = chunk_pages(pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
-        if not chunks:
-            raise HTTPException(status_code=400, detail="No readable text found to chunk in the document.")
-
-        if len(chunks) > MAX_CHUNKS_PER_DOC:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Document produced {len(chunks)} chunks, exceeding the safety limit of {MAX_CHUNKS_PER_DOC} chunks.",
-            )
-
-        contents = [c["content"] for c in chunks]
-        vectors = embed_documents(contents)
-
-        count = ingest_chunks(
-            chunks=chunks,
-            source=doc.get("filename", file_path.name),
-            vectors=vectors,
-            tenant_id=authorized_tenant,
-            doc_id=doc.get("doc_id", ""),
-        )
-
-        save_document_chunks(
+        job = create_job(
             doc_id=req.doc_id,
-            chunks=chunks,
             tenant_id=authorized_tenant,
-            source=doc.get("filename", file_path.name),
-            id_token=user.get("id_token"),
+            uid=uid,
+            filename=filename,
+            status="completed",
+            stage="Completed (duplicate skipped)",
+            progress=100,
         )
-
-        updated_doc = update_document_record(
-            req.doc_id,
-            {
-                "status": "completed",
-                "chunk_count": count,
-                "content_hash": file_hash,
-                "error_message": None,
-                "updated_timestamp": datetime.now(timezone.utc).isoformat(),
-            },
-            user.get("id_token"),
-        )
-
-        full_extracted_text = "\n\n".join(
-            f"[Page {p['page']}]\n{p['text']}" for p in pages if p.get("text", "").strip()
-        )
-
+        update_job(job["job_id"], {
+            "chunks_ingested": doc.get("chunk_count", 0),
+            "skipped_duplicate": True,
+        })
         return {
-            "status": "success",
-            "message": f"Successfully ingested {count} chunks of '{doc.get('filename')}' into Tenant '{authorized_tenant}'.",
-            "chunks_ingested": count,
-            "document": updated_doc,
-            "extracted_text": full_extracted_text,
-            "filename": doc.get("filename", file_path.name),
+            "status": "completed",
+            "job_id": job["job_id"],
+            "doc_id": req.doc_id,
+            "job_status": "completed",
+            "stage": "Completed (duplicate skipped)",
+            "progress": 100,
+            "chunks_ingested": doc.get("chunk_count", 0),
+            "skipped_duplicate": True,
+            "message": f"Document '{filename}' is already ingested with {doc.get('chunk_count')} chunks. Duplicate processing skipped.",
         }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("Document ingestion failed for doc_id '%s': %s", req.doc_id, exc, exc_info=True)
-        update_document_record(
-            req.doc_id,
-            {"status": "failed", "error_message": "Internal ingestion error."},
-            user.get("id_token"),
-        )
+
+    # 5. Prevent duplicate concurrent queueing for the same document
+    active_job = get_active_job_for_doc(req.doc_id, authorized_tenant)
+    if active_job:
+        return {
+            "status": "accepted",
+            "job_id": active_job["job_id"],
+            "doc_id": req.doc_id,
+            "job_status": active_job["status"],
+            "stage": active_job.get("stage", "Processing"),
+            "progress": active_job.get("progress", 0),
+            "message": f"Document '{filename}' is already queued or processing.",
+        }
+
+    # 6. Create persistent job & schedule FastAPI BackgroundTasks worker (runs off event loop)
+    job = create_job(
+        doc_id=req.doc_id,
+        tenant_id=authorized_tenant,
+        uid=uid,
+        filename=filename,
+        status="pending",
+        stage="Queued for background processing",
+        progress=0,
+    )
+    update_document_record(req.doc_id, {"status": "pending", "error_message": None}, user.get("id_token"))
+
+    background_tasks.add_task(
+        run_background_ingestion,
+        job_id=job["job_id"],
+        doc_id=req.doc_id,
+        tenant_id=authorized_tenant,
+        id_token=user.get("id_token"),
+    )
+
+    return {
+        "status": "accepted",
+        "job_id": job["job_id"],
+        "doc_id": req.doc_id,
+        "job_status": "pending",
+        "stage": "Queued for background processing",
+        "progress": 0,
+        "message": f"Ingestion queued for '{filename}'. Poll /documents/jobs/{job['job_id']} for status.",
+    }
+
+
+@router.get("/jobs/{job_id}")
+@router.get("/ingest/{job_id}/status")
+def get_ingestion_job_status(
+    job_id: str,
+    auth: dict = Depends(require_tenant_permission("READ")),
+):
+    """Returns the current status and progress of a background ingestion job, strictly scoped to the tenant."""
+    authorized_tenant = auth["tenant_id"]
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Ingestion job '{job_id}' not found.")
+    if job.get("tenant_id") != authorized_tenant:
         raise HTTPException(
-            status_code=500,
-            detail="Document ingestion failed due to an internal processing error.",
-        ) from exc
+            status_code=403,
+            detail=f"Access Denied: Job '{job_id}' belongs to another tenant.",
+        )
+
+    return {
+        "job_id": job["job_id"],
+        "doc_id": job["doc_id"],
+        "filename": job.get("filename", ""),
+        "status": job["status"],
+        "stage": job.get("stage", ""),
+        "progress": job.get("progress", 0),
+        "chunks_ingested": job.get("chunks_ingested", 0),
+        "error_message": job.get("error_message"),
+        "extracted_text": job.get("extracted_text"),
+        "skipped_duplicate": job.get("skipped_duplicate", False),
+        "created_at": job.get("created_at"),
+        "updated_at": job.get("updated_at"),
+    }
 
 
 @router.put("/update")

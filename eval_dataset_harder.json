@@ -358,5 +358,15 @@
     "required_keywords": ["15th September", "Certificates", "trophies"],
     "out_of_scope": false,
     "note": "Paraphrase covering images.png"
+  },
+  {
+    "id": 37,
+    "type": "paraphrase",
+    "question": "How did the learning rate schedule behave linearly at the start of training and proportionally afterward, and what warmup step count was used?",
+    "expected_doc": "Attention is all you need.pdf",
+    "expected_pages": [7],
+    "required_keywords": ["lrate", "warmup_steps", "4000"],
+    "out_of_scope": false,
+    "note": "Verified thumbs-down evaluation candidate against page 7 of Attention is all you need.pdf"
   }
 ]

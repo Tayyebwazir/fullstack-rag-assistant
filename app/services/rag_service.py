@@ -1,3 +1,6 @@
+import time
+import uuid
+
 from app.config import (
     CHAT_MEMORY_WINDOW,
     DISTANCE_THRESHOLD,
@@ -11,6 +14,7 @@ from app.config import (
 )
 from app.services.chat_memory import chat_memory_store, rewrite_query_with_history
 from app.services.embeddings import embed_query
+from app.services.feedback_log import log_rag_interaction
 from app.services.vector_store import search_chunks
 from app.services.intent import is_conversational_or_greeting
 from app.services.reranker import rerank_chunks
@@ -158,6 +162,8 @@ def answer_question(
     chat_history: list[dict[str, str]] | None = None,
 ) -> dict:
     """Answers a question using the shared RAG pipeline, short-term memory, and shared Gemini client."""
+    t0 = time.perf_counter()
+    answer_id = str(uuid.uuid4())
     client = get_gemini_client()
 
     if is_conversational_or_greeting(question):
@@ -169,7 +175,19 @@ def answer_question(
         answer_text = resp.text or "Hello! How can I assist you with your documents today?"
         if user_id:
             chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, answer_text)
+        log_rag_interaction(
+            answer_id=answer_id,
+            endpoint="/ask",
+            uid=user_id,
+            tenant_id=tenant_id,
+            original_query=question,
+            rewritten_query=question,
+            selected_chunks=[],
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            has_chunks=False,
+        )
         return {
+            "answer_id": answer_id,
             "answer": answer_text,
             "sources": [],
         }
@@ -185,7 +203,19 @@ def answer_question(
         fallback_answer = "I could not find relevant information in the ingested document."
         if user_id:
             chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, fallback_answer)
+        log_rag_interaction(
+            answer_id=answer_id,
+            endpoint="/ask",
+            uid=user_id,
+            tenant_id=tenant_id,
+            original_query=question,
+            rewritten_query=pipeline_result.get("effective_query", question),
+            selected_chunks=[],
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            has_chunks=False,
+        )
         return {
+            "answer_id": answer_id,
             "answer": fallback_answer,
             "sources": [],
         }
@@ -197,7 +227,19 @@ def answer_question(
     answer_text = response.text or "No answer generated"
     if user_id:
         chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, answer_text)
+    log_rag_interaction(
+        answer_id=answer_id,
+        endpoint="/ask",
+        uid=user_id,
+        tenant_id=tenant_id,
+        original_query=question,
+        rewritten_query=pipeline_result.get("effective_query", question),
+        selected_chunks=pipeline_result["selected_chunks"],
+        latency_ms=(time.perf_counter() - t0) * 1000,
+        has_chunks=True,
+    )
     return {
+        "answer_id": answer_id,
         "answer": answer_text,
         "sources": pipeline_result["sources"],
     }
@@ -212,6 +254,8 @@ def stream_answer_question(
     chat_history: list[dict[str, str]] | None = None,
 ):
     """Streams RAG responses (events) using the shared RAG pipeline and short-term memory."""
+    t0 = time.perf_counter()
+    answer_id = str(uuid.uuid4())
     client = get_gemini_client()
 
     if is_conversational_or_greeting(question):
@@ -220,7 +264,7 @@ def stream_answer_question(
             model=GENERATION_MODEL,
             contents=greeting_prompt,
         )
-        yield {"type": "metadata", "chunks": [], "reranked": []}
+        yield {"type": "metadata", "answer_id": answer_id, "chunks": [], "reranked": []}
         tokens = []
         for chunk in stream:
             if chunk.text:
@@ -228,7 +272,18 @@ def stream_answer_question(
                 yield {"type": "token", "token": chunk.text}
         if user_id and tokens:
             chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, "".join(tokens))
-        yield {"type": "done"}
+        log_rag_interaction(
+            answer_id=answer_id,
+            endpoint="/ask-stream",
+            uid=user_id,
+            tenant_id=tenant_id,
+            original_query=question,
+            rewritten_query=question,
+            selected_chunks=[],
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            has_chunks=False,
+        )
+        yield {"type": "done", "answer_id": answer_id}
         return
 
     history = _resolve_history(user_id, tenant_id, conversation_id, chat_history)
@@ -241,6 +296,7 @@ def stream_answer_question(
 
     yield {
         "type": "metadata",
+        "answer_id": answer_id,
         "chunks": pipeline_result["chunks"],
         "reranked": pipeline_result["reranked"],
     }
@@ -253,7 +309,18 @@ def stream_answer_question(
         }
         if user_id:
             chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, fallback_answer)
-        yield {"type": "done"}
+        log_rag_interaction(
+            answer_id=answer_id,
+            endpoint="/ask-stream",
+            uid=user_id,
+            tenant_id=tenant_id,
+            original_query=question,
+            rewritten_query=pipeline_result.get("effective_query", question),
+            selected_chunks=[],
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            has_chunks=False,
+        )
+        yield {"type": "done", "answer_id": answer_id}
         return
 
     stream = client.models.generate_content_stream(
@@ -268,4 +335,15 @@ def stream_answer_question(
 
     if user_id and tokens:
         chat_memory_store.append_turn(user_id, tenant_id, conversation_id, question, "".join(tokens))
-    yield {"type": "done"}
+    log_rag_interaction(
+        answer_id=answer_id,
+        endpoint="/ask-stream",
+        uid=user_id,
+        tenant_id=tenant_id,
+        original_query=question,
+        rewritten_query=pipeline_result.get("effective_query", question),
+        selected_chunks=pipeline_result["selected_chunks"],
+        latency_ms=(time.perf_counter() - t0) * 1000,
+        has_chunks=True,
+    )
+    yield {"type": "done", "answer_id": answer_id}

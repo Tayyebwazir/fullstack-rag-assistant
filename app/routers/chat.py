@@ -9,8 +9,9 @@ logger = logging.getLogger(__name__)
 
 from app.config import GENERATION_MODEL
 from app.dependencies import require_tenant_permission, resolve_authorized_user
-from app.schemas import QuestionRequest
+from app.schemas import FeedbackRequest, QuestionRequest
 from app.services.auth import get_current_user
+from app.services.feedback_log import submit_feedback
 from app.services.gemini_client import get_gemini_client
 from app.services.intent import is_conversational_or_greeting
 from app.services.rate_limiter import check_question_rate_limit
@@ -107,3 +108,18 @@ def ask_question_stream(
             yield f"data: {err_payload}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@router.post("/feedback", status_code=201)
+def record_answer_feedback(
+    request: FeedbackRequest,
+    auth: dict = Depends(require_tenant_permission("READ")),
+):
+    """Records authenticated thumbs-up/down feedback for a generated answer without exposing tenant IDs."""
+    return submit_feedback(
+        uid=auth["user"]["uid"],
+        tenant_id=auth["tenant_id"],
+        answer_id=request.answer_id,
+        rating=request.rating,
+        comment=request.comment,
+    )

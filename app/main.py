@@ -1,7 +1,7 @@
 """FastAPI application entry point wiring CORS middleware and feature routers."""
 
 from contextlib import asynccontextmanager
-from fastapi import Depends, FastAPI
+from fastapi import BackgroundTasks, Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import ALLOWED_ORIGINS, COHERE_API_KEY
@@ -65,10 +65,11 @@ def get_sources(
     return _get_sources_endpoint(tenant_id=tenant_id, user=user)
 
 
-@app.post("/ingest")
+@app.post("/ingest", status_code=202)
 def ingest_root(
     req: DocIdRequest,
+    background_tasks: BackgroundTasks,
     auth: dict = Depends(require_tenant_permission("INGEST")),
 ):
     """Secured root alias for /documents/ingest."""
-    return _ingest_document_endpoint(req=req, auth=auth)
+    return _ingest_document_endpoint(req=req, background_tasks=background_tasks, auth=auth)
