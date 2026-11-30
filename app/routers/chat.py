@@ -13,6 +13,7 @@ from app.schemas import QuestionRequest
 from app.services.auth import get_current_user
 from app.services.gemini_client import get_gemini_client
 from app.services.intent import is_conversational_or_greeting
+from app.services.rate_limiter import check_question_rate_limit
 from app.services.rag_service import (
     answer_question,
     get_greeting_prompt,
@@ -47,6 +48,9 @@ def ask_question(
             detail=f"Access Denied: You are not authorized to access tenant '{request.tenant_id}'.",
         )
 
+    # Enforce shared per-user question rate limit & daily quota before any external API calls
+    check_question_rate_limit(auth["user"]["uid"])
+
     try:
         return answer_question(
             request.question,
@@ -78,6 +82,9 @@ def ask_question_stream(
 
     if request.tenant_id and request.tenant_id != authorized_tenant:
         return _sse_error_response(f"403 Forbidden - You are not authorized to access tenant '{request.tenant_id}'.")
+
+    # Enforce shared per-user question rate limit & daily quota before streaming or calling external APIs
+    check_question_rate_limit(user.get("uid"))
 
     def event_generator():
         try:

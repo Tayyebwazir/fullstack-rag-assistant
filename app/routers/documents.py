@@ -16,10 +16,13 @@ from app.config import (
     BASE_DIR,
     CHUNK_OVERLAP,
     CHUNK_SIZE,
-    INGEST_RATE_LIMIT,
-    INGEST_RATE_WINDOW_SECONDS,
     MAX_CHUNKS_PER_DOC,
     MAX_PDF_PAGES,
+)
+from app.services.rate_limiter import (
+    RATE_LIMIT_STORE,
+    check_ingest_rate_limit,
+    check_upload_rate_limit,
 )
 from app.dependencies import (
     get_authorized_document,
@@ -134,6 +137,9 @@ async def upload_document(
     authorized_tenant = auth["tenant_id"]
     uid = user.get("uid")
 
+    # Enforce per-user upload rate limit before reading/saving file or hitting Firestore
+    check_upload_rate_limit(uid)
+
     ext, contents = await _validate_and_read_upload(file, "Uploaded file is empty.")
 
     doc_id = str(uuid.uuid4())
@@ -174,9 +180,6 @@ async def upload_document(
     }
 
 
-RATE_LIMIT_STORE = BASE_DIR / "app" / "data" / "rate_limits.json"
-
-
 def _compute_file_hash(file_path: Path) -> str:
     """Computes SHA-256 content hash of the document file for duplicate detection."""
     sha256 = hashlib.sha256()
@@ -184,37 +187,6 @@ def _compute_file_hash(file_path: Path) -> str:
         while chunk := f.read(65536):
             sha256.update(chunk)
     return sha256.hexdigest()
-
-
-def check_ingest_rate_limit(uid: str) -> None:
-    """Enforces shared rate limit per user per hour across instances, returning 429 if exceeded."""
-    RATE_LIMIT_STORE.parent.mkdir(parents=True, exist_ok=True)
-    now = time.time()
-    records = {}
-    if RATE_LIMIT_STORE.exists():
-        try:
-            with open(RATE_LIMIT_STORE, "r", encoding="utf-8") as f:
-                records = json.load(f)
-        except Exception:
-            records = {}
-
-    user_timestamps = records.get(uid, [])
-    # Filter to timestamps within the rolling window (last 1 hour)
-    valid_timestamps = [ts for ts in user_timestamps if (now - ts) < INGEST_RATE_WINDOW_SECONDS]
-
-    if len(valid_timestamps) >= INGEST_RATE_LIMIT:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Rate limit exceeded: Maximum {INGEST_RATE_LIMIT} document ingestions per hour. Please try again later.",
-        )
-
-    valid_timestamps.append(now)
-    records[uid] = valid_timestamps
-    try:
-        with open(RATE_LIMIT_STORE, "w", encoding="utf-8") as f:
-            json.dump(records, f)
-    except Exception as e:
-        logger.warning("Could not persist rate limits: %s", e)
 
 
 @router.post("/ingest")
