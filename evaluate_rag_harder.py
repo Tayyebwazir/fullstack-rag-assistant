@@ -2,7 +2,7 @@
 RAG Harder Evaluation Script — Feature: feature/harder-evaluation
 
 Improvements over the baseline evaluate_rag.py:
-  - Loads questions from eval_dataset_harder.json (25 in-scope + 7 out-of-scope = 32 total)
+  - Loads questions from eval_dataset_harder.json (29 in-scope + 7 out-of-scope = 36 total)
   - Question types: exact_term, paraphrase, multi_hop, multi_page, out_of_scope
   - Hit detection: document name + page hit + answer-content keyword match
   - Multi-hop/multi-page: measures full evidence retrieval (all required pages found)
@@ -21,8 +21,10 @@ Usage:
 
 import argparse
 import json
+import re
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -39,6 +41,7 @@ from app.config import (
     TOP_K,
 )
 from app.services.chunker import chunk_pages
+from app.services.document_loader import load_document
 from app.services.embeddings import embed_documents
 from app.services.pdf_loader import load_pdf
 from app.services.rag_service import prepare_rag_pipeline
@@ -54,6 +57,7 @@ from app.services.vector_store import (
 # Default dataset path
 # ---------------------------------------------------------------------------
 DEFAULT_DATASET_PATH = BASE_DIR / "eval_dataset_harder.json"
+DATA_DIR = PDF_PATH.parent
 COMPARISON_THRESHOLDS = [0.20, 0.30, 0.40]
 
 
@@ -62,7 +66,7 @@ COMPARISON_THRESHOLDS = [0.20, 0.30, 0.40]
 # ---------------------------------------------------------------------------
 
 def load_eval_dataset(path: Path) -> list[dict]:
-    """Loads evaluation questions from a JSON file."""
+    """Loads evaluation questions from a JSON file and validates unique IDs."""
     if not path.exists():
         raise FileNotFoundError(
             f"Evaluation dataset not found: {path}. "
@@ -70,24 +74,52 @@ def load_eval_dataset(path: Path) -> list[dict]:
         )
     with open(path, encoding="utf-8") as fh:
         dataset = json.load(fh)
-    # Validate structure
+    # Validate structure and unique IDs
+    seen_ids: set = set()
     for item in dataset:
         assert "id" in item and "question" in item and "out_of_scope" in item, (
             f"Dataset item missing required fields: {item}"
         )
+        qid = item["id"]
+        assert qid not in seen_ids, f"Duplicate question ID in dataset: {qid}"
+        seen_ids.add(qid)
     return dataset
+
+
+def validate_dataset_counts(
+    dataset: list[dict],
+    expected_total: int = 36,
+    expected_in_scope: int = 29,
+    expected_oos: int = 7,
+) -> None:
+    """Validates exact question counts (total, in-scope, out-of-scope) and unique IDs."""
+    ids = [item["id"] for item in dataset]
+    if len(ids) != len(set(ids)):
+        raise AssertionError(f"Duplicate question IDs found in dataset: {ids}")
+    if len(dataset) != expected_total:
+        raise AssertionError(f"Expected exactly {expected_total} questions, got {len(dataset)}")
+    in_scope = sum(1 for item in dataset if not item.get("out_of_scope"))
+    oos = sum(1 for item in dataset if item.get("out_of_scope"))
+    if in_scope != expected_in_scope or oos != expected_oos:
+        raise AssertionError(
+            f"Expected {expected_in_scope} in-scope and {expected_oos} out-of-scope questions, "
+            f"got {in_scope} in-scope and {oos} out-of-scope"
+        )
 
 
 # ---------------------------------------------------------------------------
 # Tenant Resolution
 # ---------------------------------------------------------------------------
 
-def resolve_tenant(requested_tenant: str | None) -> str:
+def resolve_tenant(requested_tenant: str | None, allow_new: bool = False) -> str:
     """Resolves active Weaviate tenant shard dynamically without hardcoded IDs."""
     existing_tenants = get_weaviate_tenants()
 
     if requested_tenant:
         if requested_tenant not in existing_tenants:
+            if allow_new:
+                print(f"[*] Tenant '{requested_tenant}' not found; will create on ingestion.")
+                return requested_tenant
             raise ValueError(
                 f"Tenant '{requested_tenant}' not found in Weaviate. "
                 f"Active tenants: {existing_tenants}"
@@ -112,31 +144,108 @@ def resolve_tenant(requested_tenant: str | None) -> str:
     raise ValueError("No active tenants found in Weaviate. Use --tenant to specify one.")
 
 
-def ensure_document_ingested(tenant_id: str, pdf_file: Path) -> int:
-    """Checks if the document exists; ingests it if missing."""
+def get_required_documents(eval_set: list[dict]) -> list[str]:
+    """Returns unique expected_doc filenames referenced by the evaluation dataset."""
+    seen: set[str] = set()
+    docs: list[str] = []
+    for item in eval_set:
+        doc_name = item.get("expected_doc")
+        if doc_name and doc_name not in seen:
+            seen.add(doc_name)
+            docs.append(doc_name)
+    return docs
+
+
+def resolve_document_path(doc_name: str, data_dir: Path = DATA_DIR) -> Path:
+    """Resolves a fixture path in data_dir and fails fast if missing."""
+    candidate = data_dir / doc_name
+    if candidate.is_file():
+        return candidate
+    direct = Path(doc_name)
+    if direct.is_file():
+        return direct
+    raise FileNotFoundError(
+        f"Required evaluation document fixture '{doc_name}' not found at '{candidate}'."
+    )
+
+
+def ensure_documents_ingested(
+    tenant_id: str,
+    eval_set: list[dict],
+    force_ingest: bool = False,
+    data_dir: Path = DATA_DIR,
+) -> dict[str, int]:
+    """
+    Ensures every unique expected_doc in eval_set exists in tenant_id, ingesting
+    any missing documents (or all documents when force_ingest=True), and verifies
+    post-ingestion chunk counts. Fails fast if any fixture is missing or ingestion fails.
+    """
+    required_docs = get_required_documents(eval_set)
+    if not required_docs:
+        return {}
+
+    # Fail fast if any required fixture is missing on disk before touching Weaviate
+    doc_paths = {doc_name: resolve_document_path(doc_name, data_dir=data_dir) for doc_name in required_docs}
+
     summary = get_tenant_documents_summary(tenant_id=tenant_id)
     doc_counts = {item["source"]: item["chunk_count"] for item in summary}
 
-    if pdf_file.name in doc_counts and doc_counts[pdf_file.name] > 0:
-        print(
-            f"[+] Found {doc_counts[pdf_file.name]} existing chunks "
-            f"for '{pdf_file.name}' in tenant '{tenant_id}'."
-        )
-        return doc_counts[pdf_file.name]
+    for doc_name, doc_path in doc_paths.items():
+        existing_count = doc_counts.get(doc_name, 0)
+        if not force_ingest and existing_count > 0:
+            print(
+                f"[+] Found {existing_count} existing chunks "
+                f"for '{doc_name}' in tenant '{tenant_id}'."
+            )
+            continue
 
-    print(f"[*] Ingesting '{pdf_file.name}' into tenant '{tenant_id}'...")
-    pages = load_pdf(pdf_file)
-    chunks = chunk_pages(pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
-    contents = [c["content"] for c in chunks]
-    vectors = embed_documents(contents)
-    total = ingest_chunks(
-        chunks=chunks,
-        source=pdf_file.name,
-        vectors=vectors,
-        tenant_id=tenant_id,
+        print(f"[*] Ingesting '{doc_name}' into tenant '{tenant_id}'...")
+        try:
+            pages = load_document(doc_path)
+            chunks = chunk_pages(pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+            if not chunks:
+                raise RuntimeError(f"No chunks extracted from '{doc_name}'.")
+            vectors = embed_documents([c["content"] for c in chunks])
+            total = ingest_chunks(
+                chunks=chunks,
+                source=doc_name,
+                vectors=vectors,
+                tenant_id=tenant_id,
+            )
+            if total <= 0:
+                raise RuntimeError(f"0 chunks ingested for '{doc_name}'.")
+            print(f"[+] Ingested {total} chunks for '{doc_name}' into tenant '{tenant_id}'.")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to ingest required document '{doc_name}' into tenant '{tenant_id}': {exc}"
+            ) from exc
+
+    verified_summary = get_tenant_documents_summary(tenant_id=tenant_id)
+    verified_counts = {item["source"]: item["chunk_count"] for item in verified_summary}
+    missing = [doc for doc in required_docs if verified_counts.get(doc, 0) <= 0]
+    if missing:
+        raise RuntimeError(
+            f"Post-ingestion verification failed for tenant '{tenant_id}'; "
+            f"missing or empty documents: {missing}"
+        )
+
+    print(
+        f"[+] Verified {len(required_docs)} required documents in tenant '{tenant_id}': "
+        + ", ".join(f"{d} ({verified_counts[d]} chunks)" for d in required_docs)
+        + "\n"
     )
-    print(f"[+] Ingested {total} chunks into tenant '{tenant_id}'.\n")
-    return total
+    return verified_counts
+
+
+def ensure_document_ingested(tenant_id: str, pdf_file: Path) -> int:
+    """Checks if a single document exists; ingests it if missing."""
+    counts = ensure_documents_ingested(
+        tenant_id=tenant_id,
+        eval_set=[{"expected_doc": pdf_file.name}],
+        force_ingest=False,
+        data_dir=pdf_file.parent,
+    )
+    return counts.get(pdf_file.name, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -159,12 +268,58 @@ def verify_cohere_functional() -> bool:
 # Hit / Evidence Detection
 # ---------------------------------------------------------------------------
 
+KEYWORD_ALIASES: dict[str, list[str]] = {
+    "encoder-decoder attention": ["cross-attention", "cross attention"],
+    "cross-attention": ["encoder-decoder attention"],
+    "encoder-decoder": ["cross-attention", "cross attention"],
+    "feed-forward": ["ffn", "position-wise feed-forward"],
+}
+
+_SUBSCRIPT_TRANSLATION = str.maketrans("₀₁₂₃₄₅₆₇₈₉²ⁿ", "01234567892n")
+
+
+def normalize_for_keyword_match(text: str) -> str:
+    """
+    Normalizes retrieved content and expected keywords for consistent matching:
+      - Unicode NFKC normalization + subscript/superscript digit mapping
+      - Case folding (lowercase)
+      - Numeric comma removal (e.g. 100,000 -> 100000)
+      - PDF formula formatting (strips underscores/carets like d_model -> dmodel, O(n^2) -> o(n2))
+      - Hyphen/dash normalization (treats hyphens and dashes as spaces)
+      - Whitespace collapsing
+    """
+    if not text:
+        return ""
+    norm = unicodedata.normalize("NFKC", text).translate(_SUBSCRIPT_TRANSLATION).lower()
+    norm = re.sub(r"(?<=\d),(?=\d)", "", norm)
+    norm = re.sub(r"[_^]", "", norm)
+    norm = re.sub(r"[-–—−]+", " ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    return norm
+
+
+def _keyword_variants(keyword: str) -> list[str]:
+    """Returns normalized keyword plus any normalized explicit aliases."""
+    raw_lower = keyword.strip().lower()
+    norm_kw = normalize_for_keyword_match(keyword)
+    aliases = KEYWORD_ALIASES.get(raw_lower, []) + KEYWORD_ALIASES.get(norm_kw, [])
+    variants = [norm_kw]
+    for alias in aliases:
+        norm_alias = normalize_for_keyword_match(alias)
+        if norm_alias and norm_alias not in variants:
+            variants.append(norm_alias)
+    return [v for v in variants if v]
+
+
 def _keyword_hit(content: str, keywords: list[str]) -> bool:
-    """Returns True if at least one required keyword appears in the chunk content."""
+    """Returns True if all required keywords (or their aliases) appear in normalized content."""
     if not keywords:
         return True
-    text = content.lower()
-    return any(kw.lower() in text for kw in keywords)
+    norm_text = normalize_for_keyword_match(content)
+    return all(
+        any(variant in norm_text for variant in _keyword_variants(kw))
+        for kw in keywords
+    )
 
 
 def _doc_name_hit(chunk: dict, expected_doc: str | None) -> bool:
@@ -191,7 +346,7 @@ def compute_hit_rank(
     Returns 1-indexed rank of first chunk that satisfies:
       - page in expected_pages
       - source doc matches expected_doc
-      - at least one required keyword found in content (if any)
+      - all required keywords found in content (if any)
     Returns None if no such chunk found.
     """
     for rank, chunk in enumerate(chunks, start=1):
@@ -209,18 +364,51 @@ def compute_evidence_coverage(
     chunks: list[dict],
     expected_pages: list[int],
     expected_doc: str | None,
+    required_keywords: list[str] | dict[int | str, list[str]] | None = None,
 ) -> tuple[int, int]:
     """
-    For multi-hop/multi-page questions, counts how many required pages were retrieved.
+    For multi-hop/multi-page questions, counts how many required pages have
+    keyword-validated evidence in the retrieved chunks.
+
+    When ``required_keywords`` is a mapping of ``{page: [keywords...]}``, every
+    keyword assigned to a given page must appear in the retrieved chunks for
+    that page (strict all-of per page). When a flat list is passed, at least
+    one keyword must appear on each retrieved page.
+
     Returns (pages_found, pages_required).
     """
     if not expected_pages:
         return 0, 0
-    retrieved_pages = set()
+
+    chunks_by_page: dict[int, list[str]] = {}
     for chunk in chunks:
-        if _doc_name_hit(chunk, expected_doc) and chunk.get("page") in expected_pages:
-            retrieved_pages.add(chunk.get("page"))
-    return len(retrieved_pages), len(expected_pages)
+        page = chunk.get("page")
+        if _doc_name_hit(chunk, expected_doc) and page in expected_pages:
+            chunks_by_page.setdefault(page, []).append(chunk.get("content", ""))
+
+    if isinstance(required_keywords, dict):
+        kw_by_page = {int(k): v for k, v in required_keywords.items()}
+        found_count = 0
+        for page in expected_pages:
+            page_texts = chunks_by_page.get(page)
+            if not page_texts:
+                continue
+            page_kws = kw_by_page.get(page, [])
+            if _keyword_hit("\n".join(page_texts), page_kws):
+                found_count += 1
+        return found_count, len(expected_pages)
+
+    found_count = 0
+    for page in expected_pages:
+        page_texts = chunks_by_page.get(page)
+        if not page_texts:
+            continue
+        if required_keywords:
+            combined = "\n".join(page_texts)
+            if not any(_keyword_hit(combined, [kw]) for kw in required_keywords):
+                continue
+        found_count += 1
+    return found_count, len(expected_pages)
 
 
 # ---------------------------------------------------------------------------
@@ -400,26 +588,49 @@ def evaluate_single_configuration(
                 print(f"[{status}] Q{qid:02d}[{q_type:12s}]: {q}")
                 print(f"       OOS Expected: rejected | Got: {retrieved_pages} | {action}", flush=True)
         else:
-            # --- Richer hit detection ---
+            # --- Independent hit detection ---
+            # Hit@1 / Hit@4 / MRR: correct document + expected page
             first_hit_rank = compute_hit_rank(
                 chunks=chunks,
                 expected_pages=expected_pages,
                 expected_doc=expected_doc,
-                required_keywords=required_keywords,
+                required_keywords=[],
             )
             first_ranks.append(first_hit_rank)
 
-            # Keyword-validated: at least one chunk has page+doc+keyword match
-            kw_ok = first_hit_rank is not None
-            keyword_hits.append(kw_ok)
+            top4_chunks = chunks[:4]
 
             # Evidence coverage (for multi_hop and multi_page)
             is_multi = q_type in ("multi_hop", "multi_page")
             if is_multi:
-                found, required = compute_evidence_coverage(chunks, expected_pages, expected_doc)
+                page_keywords = item.get("page_keywords")
+                found, required = compute_evidence_coverage(
+                    top4_chunks,
+                    expected_pages,
+                    expected_doc,
+                    required_keywords=page_keywords if page_keywords is not None else required_keywords,
+                )
                 evidence_coverages.append((found, required))
+                matching_texts = [
+                    c.get("content", "")
+                    for c in top4_chunks
+                    if _doc_name_hit(c, expected_doc) and _page_hit(c.get("page"), expected_pages)
+                ]
+                kw_ok = (
+                    required > 0
+                    and found == required
+                    and _keyword_hit("\n".join(matching_texts), required_keywords)
+                )
             else:
                 evidence_coverages.append((0, 0))  # placeholder
+                kw_hit_rank = compute_hit_rank(
+                    chunks=top4_chunks,
+                    expected_pages=expected_pages,
+                    expected_doc=expected_doc,
+                    required_keywords=required_keywords,
+                )
+                kw_ok = kw_hit_rank is not None
+            keyword_hits.append(kw_ok)
 
             if verbose:
                 rank_str = str(first_hit_rank) if first_hit_rank is not None else "-"
@@ -726,15 +937,13 @@ def main():
     eval_set = load_eval_dataset(dataset_path)
     print(f"[+] Loaded {len(eval_set)} evaluation questions from '{dataset_path.name}'", flush=True)
 
-    tenant = resolve_tenant(args.tenant)
+    tenant = resolve_tenant(args.tenant, allow_new=args.ingest)
 
-    if args.ingest:
-        pages = load_pdf(PDF_PATH)
-        chunks = chunk_pages(pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
-        vectors = embed_documents([c["content"] for c in chunks])
-        ingest_chunks(chunks=chunks, source=PDF_PATH.name, vectors=vectors, tenant_id=tenant)
-    else:
-        ensure_document_ingested(tenant_id=tenant, pdf_file=PDF_PATH)
+    ensure_documents_ingested(
+        tenant_id=tenant,
+        eval_set=eval_set,
+        force_ingest=args.ingest,
+    )
 
     try:
         if args.compare:

@@ -34,15 +34,22 @@ if ROOT not in sys.path:
 
 from evaluate_rag_harder import (
     COMPARISON_THRESHOLDS,
+    DATA_DIR,
     _doc_name_hit,
     _keyword_hit,
     _page_hit,
     calculate_evaluation_metrics,
     compute_evidence_coverage,
     compute_hit_rank,
+    ensure_documents_ingested,
     evaluate_single_configuration,
+    get_required_documents,
     load_eval_dataset,
+    normalize_for_keyword_match,
     print_comparison_table,
+    resolve_document_path,
+    resolve_tenant,
+    validate_dataset_counts,
     print_evaluation_summary,
     run_comparison,
     run_evaluation,
@@ -168,11 +175,11 @@ class TestDatasetLoading:
     """Tests for load_eval_dataset."""
 
     def test_loads_harder_dataset_file(self):
-        """The default harder dataset should load with >= 25 questions."""
+        """The default harder dataset must load exactly 36 questions."""
         if not DEFAULT_DATASET_PATH.exists():
             pytest.skip(f"Dataset file not found: {DEFAULT_DATASET_PATH}")
         dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
-        assert len(dataset) >= 25, f"Expected >= 25 questions, got {len(dataset)}"
+        assert len(dataset) == 36, f"Expected 36 questions, got {len(dataset)}"
 
     def test_dataset_has_required_fields(self):
         """Every question must have id, question, out_of_scope fields."""
@@ -193,15 +200,75 @@ class TestDatasetLoading:
         for required_type in ("paraphrase", "multi_hop", "multi_page", "out_of_scope", "exact_term"):
             assert required_type in types_present, f"Question type '{required_type}' missing from dataset"
 
+    def test_dataset_keywords_no_generic_duplicate_or_single_letter(self):
+        """Keywords must not contain single-letter, duplicate, or generic tokens; multi-page/multi-hop items define page_keywords."""
+        if not DEFAULT_DATASET_PATH.exists():
+            pytest.skip("Dataset file missing")
+        dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
+        generic_tokens = {"table", "model", "data", "text", "page"}
+        for item in dataset:
+            kws = item.get("required_keywords", [])
+            lowered = [kw.lower() for kw in kws]
+            assert len(lowered) == len(set(lowered)), f"Q{item['id']} has duplicate keywords: {kws}"
+            for kw in kws:
+                assert len(kw.strip()) > 1, f"Q{item['id']} has single-letter keyword: {kw!r}"
+                assert kw.lower() not in generic_tokens, f"Q{item['id']} has generic keyword: {kw!r}"
+
+            if item.get("type") in ("multi_page", "multi_hop"):
+                pk = item.get("page_keywords")
+                assert isinstance(pk, dict) and pk, f"Q{item['id']} missing page_keywords"
+                for page in item.get("expected_pages", []):
+                    page_kws = pk.get(str(page)) or pk.get(page)
+                    assert page_kws, f"Q{item['id']} missing page_keywords for page {page}"
+                    page_lowered = [k.lower() for k in page_kws]
+                    assert len(page_lowered) == len(set(page_lowered)), f"Q{item['id']} page {page} has duplicates"
+                    for k in page_kws:
+                        assert len(k.strip()) > 1, f"Q{item['id']} page {page} has single-letter keyword: {k!r}"
+                        assert k.lower() not in generic_tokens, f"Q{item['id']} page {page} has generic keyword: {k!r}"
+
     def test_dataset_in_scope_count(self):
-        """Dataset must have more in-scope than out-of-scope questions."""
+        """Dataset must have exactly 29 in-scope and 7 out-of-scope questions (36 total)."""
         if not DEFAULT_DATASET_PATH.exists():
             pytest.skip("Dataset file missing")
         dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
         in_scope = [q for q in dataset if not q.get("out_of_scope")]
         oos = [q for q in dataset if q.get("out_of_scope")]
-        assert len(in_scope) >= 7, f"Expected >= 7 out-of-scope questions, got {len(oos)}"
-        assert len(in_scope) > len(oos), "Expected more in-scope than out-of-scope questions"
+        assert len(in_scope) == 29, f"Expected 29 in-scope questions, got {len(in_scope)}"
+        assert len(oos) == 7, f"Expected 7 out-of-scope questions, got {len(oos)}"
+        validate_dataset_counts(dataset)
+
+    def test_dataset_question_ids_are_unique(self):
+        """All question IDs in the harder dataset must be unique."""
+        if not DEFAULT_DATASET_PATH.exists():
+            pytest.skip("Dataset file missing")
+        dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
+        ids = [q["id"] for q in dataset]
+        assert len(ids) == len(set(ids)), f"Duplicate question IDs found: {ids}"
+        assert ids == list(range(1, 37))
+
+    def test_duplicate_question_id_rejected(self, tmp_path):
+        """load_eval_dataset and validate_dataset_counts must fail on duplicate question IDs."""
+        dup_data = [
+            {"id": 1, "question": "Q1", "out_of_scope": False},
+            {"id": 1, "question": "Q1 duplicate", "out_of_scope": False},
+        ]
+        dup_file = tmp_path / "dup.json"
+        dup_file.write_text(json.dumps(dup_data), encoding="utf-8")
+        with pytest.raises(AssertionError, match="Duplicate question ID"):
+            load_eval_dataset(dup_file)
+        with pytest.raises(AssertionError, match="Duplicate question IDs"):
+            validate_dataset_counts(dup_data, expected_total=2, expected_in_scope=2, expected_oos=0)
+
+    def test_missing_or_extra_questions_rejected(self):
+        """validate_dataset_counts must fail when questions are missing or added unexpectedly."""
+        dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
+        # Missing 1 question (35 total)
+        with pytest.raises(AssertionError, match="Expected exactly 36 questions, got 35"):
+            validate_dataset_counts(dataset[:-1])
+        # Extra unexpected question (37 total)
+        extra = dataset + [{"id": 37, "question": "Extra Q", "out_of_scope": False}]
+        with pytest.raises(AssertionError, match="Expected exactly 36 questions, got 37"):
+            validate_dataset_counts(extra)
 
     def test_missing_dataset_raises_file_not_found(self, tmp_path):
         """Missing dataset path raises FileNotFoundError with helpful message."""
@@ -226,7 +293,11 @@ class TestHitDetection:
     """Unit tests for _keyword_hit, _page_hit, _doc_name_hit, compute_hit_rank."""
 
     def test_keyword_hit_found(self):
-        assert _keyword_hit("Attention softmax formula", ["softmax", "d_k"]) is True
+        assert _keyword_hit("Attention softmax formula with d_k", ["softmax", "d_k"]) is True
+
+    def test_keyword_hit_partial_match_fails(self):
+        """Strict all-of matching: having only 1 of 2 required keywords must return False."""
+        assert _keyword_hit("Attention softmax formula", ["softmax", "d_k"]) is False
 
     def test_keyword_hit_not_found(self):
         assert _keyword_hit("BLEU score results", ["softmax", "d_k"]) is False
@@ -317,10 +388,43 @@ class TestEvidenceCoverage:
 
     def test_full_evidence_all_pages_retrieved(self):
         chunks = [
-            {"source": "Attention is all you need.pdf", "page": 3},
-            {"source": "Attention is all you need.pdf", "page": 5},
+            {"source": "Attention is all you need.pdf", "page": 3, "content": "encoder self-attention"},
+            {"source": "Attention is all you need.pdf", "page": 5, "content": "masking subsequent"},
         ]
-        found, required = compute_evidence_coverage(chunks, [3, 5], "Attention is all you need.pdf")
+        found, required = compute_evidence_coverage(chunks, [3, 5], "Attention is all you need.pdf", ["encoder", "masking"])
+        assert found == 2
+        assert required == 2
+
+    def test_evidence_requires_keyword_on_each_page(self):
+        """An incorrect chunk on page 5 without any required keyword must NOT count as page 5 evidence."""
+        chunks = [
+            {"source": "Attention is all you need.pdf", "page": 3, "content": "encoder self-attention"},
+            {"source": "Attention is all you need.pdf", "page": 5, "content": "unrelated filler text"},
+        ]
+        found, required = compute_evidence_coverage(chunks, [3, 5], "Attention is all you need.pdf", ["encoder", "masking"])
+        assert found == 1
+        assert required == 2
+
+    def test_page_keywords_rejects_unrelated_or_partial_page_evidence(self):
+        """Page-specific keyword groups require ALL assigned keywords on each page, rejecting cross-page leakage."""
+        page_kws = {"2": ["sequential", "parallelization"], "6": ["O(1)", "path length"]}
+        chunks = [
+            {"source": "Attention is all you need.pdf", "page": 2, "content": "O(1) path length sequential"},
+            {"source": "Attention is all you need.pdf", "page": 6, "content": "O(1) maximum path length"},
+        ]
+        # Page 2 has 'O(1)' (from page 6) and 'sequential', but is missing 'parallelization'
+        found, required = compute_evidence_coverage(chunks, [2, 6], "Attention is all you need.pdf", page_kws)
+        assert found == 1
+        assert required == 2
+
+    def test_page_keywords_passes_when_every_page_has_all_assigned_keywords(self):
+        """Page-specific keyword groups pass when every required page contains all of its assigned keywords."""
+        page_kws = {"2": ["sequential", "parallelization"], "6": ["O(1)", "path length"]}
+        chunks = [
+            {"source": "Attention is all you need.pdf", "page": 2, "content": "sequential nature precludes parallelization"},
+            {"source": "Attention is all you need.pdf", "page": 6, "content": "O(1) maximum path length"},
+        ]
+        found, required = compute_evidence_coverage(chunks, [2, 6], "Attention is all you need.pdf", page_kws)
         assert found == 2
         assert required == 2
 
@@ -504,10 +608,10 @@ class TestOutOfScopeRejection:
 # ---------------------------------------------------------------------------
 
 class TestCorrectPageWrongContent:
-    """Verifies that page-only hit without keyword match does NOT count as valid hit."""
+    """Verifies Hit@4 (doc+page) and KW@4 (doc+page+keyword) are calculated independently."""
 
-    def test_page_hit_without_keyword_does_not_count(self):
-        """A chunk on the right page but without required keywords is not a hit."""
+    def test_page_hit_without_keyword_passes_hit4_but_fails_kw4(self):
+        """A chunk on the right doc+page without required keywords passes Hit@4 but fails KW@4."""
         chunk_wrong_content = [
             {
                 "source": "Attention is all you need.pdf",
@@ -538,10 +642,53 @@ class TestCorrectPageWrongContent:
                 verbose=False,
                 print_summary=False,
             )
-            assert metrics["hit_at_1"] == pytest.approx(0.0), (
-                "Hit@1 should be 0 when page matches but required keyword is absent"
+            assert metrics["hit_at_1"] == pytest.approx(100.0)
+            assert metrics["hit_at_4"] == pytest.approx(100.0)
+            assert metrics["keyword_validated_hit_at_4"] == pytest.approx(0.0), (
+                "KW@4 must be 0 when doc+page match but required keywords are absent"
             )
-            assert metrics["keyword_validated_hit_at_4"] == pytest.approx(0.0)
+
+    def test_mixed_questions_hit4_diverges_from_kw4(self):
+        """With 2 questions (one with keywords, one missing keywords), Hit@4=100% while KW@4=50%."""
+        q_pair = [
+            SAMPLE_EVAL_SET[0],  # page 4, keywords ["softmax", "d_k"]
+            {
+                "id": 99,
+                "type": "exact_term",
+                "question": "What is MultiHead?",
+                "expected_doc": "Attention is all you need.pdf",
+                "expected_pages": [5],
+                "required_keywords": ["MultiHead", "Concat"],
+                "out_of_scope": False,
+            },
+        ]
+
+        def mock_pipeline(**kwargs):
+            if "MultiHead" in kwargs["question"]:
+                chunks = [{"source": "Attention is all you need.pdf", "page": 5, "chunk_index": 1, "content": "Unrelated text on page 5"}]
+            else:
+                chunks = [{"source": "Attention is all you need.pdf", "page": 4, "chunk_index": 0, "content": "softmax d_k formula"}]
+            return {
+                "has_chunks": True,
+                "chunks": chunks,
+                "reranked": [],
+                "selected_chunks": chunks,
+                "context": "...",
+                "prompt": "",
+                "sources": chunks,
+            }
+
+        with patch("evaluate_rag_harder.prepare_rag_pipeline", side_effect=mock_pipeline):
+            metrics = evaluate_single_configuration(
+                tenant_id="test-tenant",
+                eval_set=q_pair,
+                distance_threshold=0.30,
+                use_rerank=False,
+                verbose=False,
+                print_summary=False,
+            )
+        assert metrics["hit_at_4"] == pytest.approx(100.0)
+        assert metrics["keyword_validated_hit_at_4"] == pytest.approx(50.0)
 
     def test_page_hit_with_keyword_counts(self):
         """A chunk on the right page WITH required keywords IS a hit."""
@@ -587,7 +734,7 @@ class TestMultiHopEvidence:
     """Tests that multi-hop/multi-page questions track evidence coverage."""
 
     def test_partial_evidence_tracked(self):
-        """When only one of two required pages is retrieved, evidence shows 1/2."""
+        """When only one of two required pages is retrieved, evidence=0% and KW@4=0% while Hit@4=100%."""
         partial_chunks = [
             {
                 "source": "Attention is all you need.pdf",
@@ -610,7 +757,7 @@ class TestMultiHopEvidence:
             }
 
         with patch("evaluate_rag_harder.prepare_rag_pipeline", side_effect=mock_pipeline):
-            multi_q = [SAMPLE_EVAL_SET[1]]  # multi_hop, expected_pages=[5, 8]
+            multi_q = [SAMPLE_EVAL_SET[1]]  # multi_hop, expected_pages=[5, 8], keywords=["MultiHead", "FFN"]
             metrics = evaluate_single_configuration(
                 tenant_id="test-tenant",
                 eval_set=multi_q,
@@ -619,27 +766,24 @@ class TestMultiHopEvidence:
                 verbose=False,
                 print_summary=False,
             )
-            # Hit@1 may succeed if page 5 matches with keyword "MultiHead"
-            # But complete_evidence_rate should be 0% (page 8 missing)
-            assert metrics["complete_evidence_rate"] is not None
-            assert metrics["complete_evidence_rate"] == pytest.approx(0.0), (
-                "Evidence rate should be 0% when page 8 is missing for multi-hop question"
-            )
+            assert metrics["hit_at_4"] == pytest.approx(100.0)
+            assert metrics["complete_evidence_rate"] == pytest.approx(0.0)
+            assert metrics["keyword_validated_hit_at_4"] == pytest.approx(0.0)
 
     def test_complete_evidence_both_pages_retrieved(self):
-        """When all required pages are retrieved, complete evidence rate = 100%."""
+        """When all required pages are retrieved with all required keywords, evidence=100% and KW@4=100%."""
         full_chunks = [
             {
                 "source": "Attention is all you need.pdf",
                 "page": 5,
                 "chunk_index": 0,
-                "content": "MultiHead FFN",
+                "content": "MultiHead attention layers",
             },
             {
                 "source": "Attention is all you need.pdf",
                 "page": 8,
                 "chunk_index": 1,
-                "content": "BLEU training",
+                "content": "FFN and BLEU training",
             },
         ]
 
@@ -649,7 +793,7 @@ class TestMultiHopEvidence:
                 "chunks": full_chunks,
                 "reranked": [],
                 "selected_chunks": full_chunks,
-                "context": "MultiHead + BLEU...",
+                "context": "MultiHead + FFN...",
                 "prompt": "",
                 "sources": full_chunks,
             }
@@ -665,6 +809,64 @@ class TestMultiHopEvidence:
                 print_summary=False,
             )
             assert metrics["complete_evidence_rate"] == pytest.approx(100.0)
+            assert metrics["keyword_validated_hit_at_4"] == pytest.approx(100.0)
+
+    def test_incorrect_page_specific_evidence_fails_kw4_preserves_hit4(self):
+        """If page 2 only has page 6's keywords (or misses a page-2 keyword), Hit@4=100% while evidence=0% and KW@4=0%."""
+        wrong_page_chunks = [
+            {
+                "source": "Attention is all you need.pdf",
+                "page": 2,
+                "chunk_index": 0,
+                "content": "O(1) path length sequential",  # missing 'parallelization'
+            },
+            {
+                "source": "Attention is all you need.pdf",
+                "page": 6,
+                "chunk_index": 1,
+                "content": "O(1) path length parallelization",  # 'parallelization' on wrong page!
+            },
+        ]
+
+        def mock_pipeline(**kwargs):
+            return {
+                "has_chunks": True,
+                "chunks": wrong_page_chunks,
+                "reranked": [],
+                "selected_chunks": wrong_page_chunks,
+                "context": "...",
+                "prompt": "",
+                "sources": wrong_page_chunks,
+            }
+
+        page_specific_q = [
+            {
+                "id": 9,
+                "type": "multi_page",
+                "question": "Table 1 and recurrent motivation?",
+                "expected_doc": "Attention is all you need.pdf",
+                "expected_pages": [2, 6],
+                "required_keywords": ["sequential", "parallelization", "O(1)", "path length"],
+                "page_keywords": {
+                    "2": ["sequential", "parallelization"],
+                    "6": ["O(1)", "path length"],
+                },
+                "out_of_scope": False,
+            }
+        ]
+
+        with patch("evaluate_rag_harder.prepare_rag_pipeline", side_effect=mock_pipeline):
+            metrics = evaluate_single_configuration(
+                tenant_id="test-tenant",
+                eval_set=page_specific_q,
+                distance_threshold=0.30,
+                use_rerank=False,
+                verbose=False,
+                print_summary=False,
+            )
+            assert metrics["hit_at_4"] == pytest.approx(100.0)
+            assert metrics["complete_evidence_rate"] == pytest.approx(0.0)
+            assert metrics["keyword_validated_hit_at_4"] == pytest.approx(0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -986,6 +1188,172 @@ class TestSummaryOutput:
 def test_comparison_thresholds_are_correct():
     """COMPARISON_THRESHOLDS must include exactly [0.20, 0.30, 0.40]."""
     assert COMPARISON_THRESHOLDS == [0.20, 0.30, 0.40]
+
+
+# ---------------------------------------------------------------------------
+# 13. Multi-document fixtures & dynamic ingestion (Issue #3)
+# ---------------------------------------------------------------------------
+
+class TestMultiDocumentIngestion:
+    """Tests for fixture resolution, multi-doc ingestion, and fail-fast verification."""
+
+    def test_all_harder_dataset_fixtures_exist_in_data_dir(self):
+        """Every expected_doc in eval_dataset_harder.json must exist in DATA_DIR."""
+        if not DEFAULT_DATASET_PATH.exists():
+            pytest.skip("Dataset file missing")
+        dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
+        required_docs = get_required_documents(dataset)
+        assert "Attention is all you need.pdf" in required_docs
+        assert "Machine-learning-Notes-5.webp" in required_docs
+        assert "images.png" in required_docs
+        for doc_name in required_docs:
+            resolved = resolve_document_path(doc_name, data_dir=DATA_DIR)
+            assert resolved.is_file(), f"Missing fixture: {resolved}"
+
+    def test_get_required_documents_unique_in_order(self):
+        """Extracts unique expected_doc values while ignoring None/empty entries."""
+        sample = [
+            {"id": 1, "expected_doc": "a.pdf", "out_of_scope": False},
+            {"id": 2, "expected_doc": "a.pdf", "out_of_scope": False},
+            {"id": 3, "expected_doc": None, "out_of_scope": True},
+            {"id": 4, "expected_doc": "b.webp", "out_of_scope": False},
+            {"id": 5, "expected_doc": "c.png", "out_of_scope": False},
+        ]
+        assert get_required_documents(sample) == ["a.pdf", "b.webp", "c.png"]
+
+    def test_missing_fixture_fails_fast_before_ingestion(self, tmp_path):
+        """Missing fixture file must raise FileNotFoundError before touching Weaviate."""
+        (tmp_path / "doc1.pdf").write_text("dummy", encoding="utf-8")
+        eval_set = [
+            {"id": 1, "expected_doc": "doc1.pdf", "out_of_scope": False},
+            {"id": 2, "expected_doc": "missing.webp", "out_of_scope": False},
+        ]
+        with patch("evaluate_rag_harder.get_tenant_documents_summary") as mock_summary, \
+             patch("evaluate_rag_harder.ingest_chunks") as mock_ingest:
+            with pytest.raises(FileNotFoundError, match="missing.webp"):
+                ensure_documents_ingested("test-tenant", eval_set, data_dir=tmp_path)
+            mock_summary.assert_not_called()
+            mock_ingest.assert_not_called()
+
+    def test_ingests_only_missing_documents_and_verifies(self, tmp_path):
+        """Already-present docs are skipped; missing docs are loaded, chunked, embedded, and verified."""
+        for name in ("doc1.pdf", "notes.webp", "poster.png"):
+            (tmp_path / name).write_bytes(b"fixture")
+
+        eval_set = [
+            {"id": 1, "expected_doc": "doc1.pdf", "out_of_scope": False},
+            {"id": 2, "expected_doc": "notes.webp", "out_of_scope": False},
+            {"id": 3, "expected_doc": "poster.png", "out_of_scope": False},
+        ]
+
+        initial_summary = [{"source": "doc1.pdf", "chunk_count": 10, "tenant": "t1"}]
+        verified_summary = [
+            {"source": "doc1.pdf", "chunk_count": 10, "tenant": "t1"},
+            {"source": "notes.webp", "chunk_count": 2, "tenant": "t1"},
+            {"source": "poster.png", "chunk_count": 1, "tenant": "t1"},
+        ]
+
+        with patch("evaluate_rag_harder.get_tenant_documents_summary", side_effect=[initial_summary, verified_summary]), \
+             patch("evaluate_rag_harder.load_document", return_value=[{"page": 1, "text": "hello world"}]) as mock_load, \
+             patch("evaluate_rag_harder.chunk_pages", return_value=[{"page": 1, "content": "hello world"}]), \
+             patch("evaluate_rag_harder.embed_documents", return_value=[[0.1, 0.2]]), \
+             patch("evaluate_rag_harder.ingest_chunks", return_value=1) as mock_ingest:
+            counts = ensure_documents_ingested("t1", eval_set, force_ingest=False, data_dir=tmp_path)
+
+        assert counts["doc1.pdf"] == 10
+        assert counts["notes.webp"] == 2
+        assert counts["poster.png"] == 1
+        assert mock_load.call_count == 2
+        assert mock_ingest.call_count == 2
+        ingested_sources = [c.kwargs["source"] for c in mock_ingest.call_args_list]
+        assert ingested_sources == ["notes.webp", "poster.png"]
+
+    def test_post_ingestion_verification_failure_raises(self, tmp_path):
+        """If a required document is still missing after ingestion, RuntimeError is raised."""
+        (tmp_path / "poster.png").write_bytes(b"fixture")
+        eval_set = [{"id": 1, "expected_doc": "poster.png", "out_of_scope": False}]
+
+        with patch("evaluate_rag_harder.get_tenant_documents_summary", side_effect=[[], []]), \
+             patch("evaluate_rag_harder.load_document", return_value=[{"page": 1, "text": "hello"}]), \
+             patch("evaluate_rag_harder.chunk_pages", return_value=[{"page": 1, "content": "hello"}]), \
+             patch("evaluate_rag_harder.embed_documents", return_value=[[0.1]]), \
+             patch("evaluate_rag_harder.ingest_chunks", return_value=1):
+            with pytest.raises(RuntimeError, match="Post-ingestion verification failed"):
+                ensure_documents_ingested("t1", eval_set, data_dir=tmp_path)
+
+    def test_resolve_tenant_allows_new_when_requested(self):
+        """resolve_tenant raises on unknown tenant by default, but allows it when allow_new=True."""
+        with patch("evaluate_rag_harder.get_weaviate_tenants", return_value=["existing-t"]):
+            with pytest.raises(ValueError, match="not found"):
+                resolve_tenant("fresh-t", allow_new=False)
+            assert resolve_tenant("fresh-t", allow_new=True) == "fresh-t"
+
+
+# ---------------------------------------------------------------------------
+# 14. Keyword normalization, aliases, and offline PyMuPDF verification (Issue #6)
+# ---------------------------------------------------------------------------
+
+class TestKeywordNormalizationAndPyMuPDF:
+    """Tests for normalize_for_keyword_match, aliases, and offline PDF keyword verification."""
+
+    def test_normalize_handles_case_whitespace_hyphens_commas_and_formulas(self):
+        """Normalization unifies case, whitespace, hyphens, numeric commas, and PDF formula notation."""
+        assert normalize_for_keyword_match("  Multi-Head\n  Attention ") == "multi head attention"
+        assert normalize_for_keyword_match("100,000 steps") == normalize_for_keyword_match("100000   steps")
+        assert normalize_for_keyword_match("d_model = 512") == normalize_for_keyword_match("dmodel = 512")
+        assert normalize_for_keyword_match("d_k") == normalize_for_keyword_match("dk")
+        assert normalize_for_keyword_match("O(n^2)") == normalize_for_keyword_match("O(n²)")
+        assert normalize_for_keyword_match("O(n2)") == normalize_for_keyword_match("O(n^2)")
+
+    def test_keyword_hit_uses_normalization_and_aliases(self):
+        """_keyword_hit matches normalized formulas, commas, hyphens, and explicit aliases."""
+        assert _keyword_hit("Trained for 100000 steps with dmodel=512", ["100,000", "d_model"]) is True
+        assert _keyword_hit("Uses cross-attention layers", ["encoder-decoder attention"]) is True
+        assert _keyword_hit("Uses encoder-decoder attention", ["cross-attention"]) is True
+        # Strict all-of still enforced: missing second keyword must fail
+        assert _keyword_hit("Uses cross-attention layers", ["encoder-decoder attention", "missing_term"]) is False
+
+    def test_multipage_coverage_applies_normalization_and_aliases(self):
+        """compute_evidence_coverage applies normalization and aliases on each required page."""
+        page_kws = {"4": ["d_k", "softmax"], "5": ["encoder-decoder attention"]}
+        chunks = [
+            {"source": "Attention is all you need.pdf", "page": 4, "content": "Scaled by dk with softmax"},
+            {"source": "Attention is all you need.pdf", "page": 5, "content": "Uses cross-attention sublayers"},
+        ]
+        found, required = compute_evidence_coverage(
+            chunks, [4, 5], "Attention is all you need.pdf", page_kws
+        )
+        assert found == 2
+        assert required == 2
+
+    def test_all_pdf_keywords_match_pymupdf_extracted_pages(self):
+        """Offline verification: every PDF question's keywords must match PyMuPDF text on its expected page(s)."""
+        import pymupdf
+
+        pdf_path = DATA_DIR / "Attention is all you need.pdf"
+        if not pdf_path.exists() or not DEFAULT_DATASET_PATH.exists():
+            pytest.skip("PDF fixture or dataset missing")
+
+        doc = pymupdf.open(pdf_path)
+        pages = {i + 1: doc[i].get_text() for i in range(len(doc))}
+        dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
+
+        pdf_questions = [q for q in dataset if q.get("expected_doc") == "Attention is all you need.pdf"]
+        assert len(pdf_questions) > 0
+
+        for item in pdf_questions:
+            qid = item["id"]
+            expected_pages = item["expected_pages"]
+            combined_text = "\n".join(pages[p] for p in expected_pages)
+            assert _keyword_hit(combined_text, item["required_keywords"]), (
+                f"Q{qid} required_keywords {item['required_keywords']} failed on PyMuPDF pages {expected_pages}"
+            )
+            page_kws = item.get("page_keywords") or {}
+            for p_key, kws in page_kws.items():
+                p_num = int(p_key)
+                assert _keyword_hit(pages[p_num], kws), (
+                    f"Q{qid} page_keywords {kws} failed on PyMuPDF page {p_num}"
+                )
 
 
 # ---------------------------------------------------------------------------

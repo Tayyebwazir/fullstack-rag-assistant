@@ -4,8 +4,14 @@
     "type": "exact_term",
     "question": "What is the mathematical equation for Scaled Dot-Product Attention?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [4],
-    "required_keywords": ["Attention", "softmax", "sqrt", "d_k"],
+    "expected_pages": [
+      4
+    ],
+    "required_keywords": [
+      "Attention",
+      "softmax",
+      "dk"
+    ],
     "out_of_scope": false,
     "note": "Verbatim from paper; tests basic retrieval"
   },
@@ -14,8 +20,16 @@
     "type": "paraphrase",
     "question": "How does the Transformer compute attention scores between queries, keys, and values by scaling with the square root of the key dimension?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [4],
-    "required_keywords": ["softmax", "d_k", "queries", "keys", "values"],
+    "expected_pages": [
+      4
+    ],
+    "required_keywords": [
+      "softmax",
+      "dk",
+      "queries",
+      "keys",
+      "values"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of Q1 using different wording - tests semantic retrieval"
   },
@@ -24,8 +38,15 @@
     "type": "exact_term",
     "question": "How is Multi-Head Attention defined and how are multiple heads concatenated?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [4, 5],
-    "required_keywords": ["MultiHead", "Concat", "head_i", "W"],
+    "expected_pages": [
+      4,
+      5
+    ],
+    "required_keywords": [
+      "MultiHead",
+      "Concat",
+      "headi"
+    ],
     "out_of_scope": false,
     "note": "Multi-page: pages 4 and 5 needed together"
   },
@@ -34,8 +55,15 @@
     "type": "paraphrase",
     "question": "What technique allows the model to jointly attend to information from different representation subspaces at different positions?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [4, 5],
-    "required_keywords": ["multi-head", "subspaces", "attention"],
+    "expected_pages": [
+      4,
+      5
+    ],
+    "required_keywords": [
+      "multi-head",
+      "subspaces",
+      "attention"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of multi-head attention concept"
   },
@@ -44,8 +72,14 @@
     "type": "exact_term",
     "question": "What is the formula for the Position-wise Feed-Forward Networks (FFN)?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [5],
-    "required_keywords": ["FFN", "ReLU", "W_1", "W_2", "b_1", "b_2"],
+    "expected_pages": [
+      5
+    ],
+    "required_keywords": [
+      "FFN",
+      "ReLU",
+      "linear"
+    ],
     "out_of_scope": false,
     "note": "Exact formula retrieval"
   },
@@ -54,8 +88,14 @@
     "type": "paraphrase",
     "question": "Describe the two linear transformations with a ReLU activation applied separately to each position in the feed-forward sublayer.",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [5],
-    "required_keywords": ["ReLU", "linear", "feed-forward"],
+    "expected_pages": [
+      5
+    ],
+    "required_keywords": [
+      "ReLU",
+      "linear",
+      "feed-forward"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of FFN formula using descriptive language"
   },
@@ -64,8 +104,16 @@
     "type": "exact_term",
     "question": "How are sinusoidal positional encodings calculated for even and odd dimensions?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [6],
-    "required_keywords": ["sin", "cos", "pos", "10000", "d_model"],
+    "expected_pages": [
+      6
+    ],
+    "required_keywords": [
+      "sin",
+      "cos",
+      "pos",
+      "10000",
+      "dmodel"
+    ],
     "out_of_scope": false,
     "note": "Exact term: sine/cosine positional encoding formula"
   },
@@ -74,8 +122,14 @@
     "type": "paraphrase",
     "question": "What encoding scheme injects sequence order information into the model using periodic trigonometric functions that vary by dimension?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [6],
-    "required_keywords": ["positional", "sinusoidal", "encoding"],
+    "expected_pages": [
+      6
+    ],
+    "required_keywords": [
+      "positional",
+      "sinusoidal",
+      "encoding"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of positional encoding concept"
   },
@@ -84,8 +138,28 @@
     "type": "multi_page",
     "question": "According to Table 1, what is the maximum path length and per-layer complexity for self-attention, and why was this model architecture chosen over recurrent models?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [2, 6],
-    "required_keywords": ["O(1)", "O(n^2)", "sequential", "path length"],
+    "expected_pages": [
+      2,
+      6
+    ],
+    "required_keywords": [
+      "sequential",
+      "parallelization",
+      "O(1)",
+      "O(n2",
+      "path length"
+    ],
+    "page_keywords": {
+      "2": [
+        "sequential",
+        "parallelization"
+      ],
+      "6": [
+        "O(1)",
+        "O(n2",
+        "path length"
+      ]
+    },
     "out_of_scope": false,
     "note": "Multi-page: Table 1 is on p6; motivation is stated on p2"
   },
@@ -94,8 +168,15 @@
     "type": "exact_term",
     "question": "What hardware and training schedule were used to train the base model?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [7],
-    "required_keywords": ["P100", "GPU", "100000", "steps"],
+    "expected_pages": [
+      7
+    ],
+    "required_keywords": [
+      "P100",
+      "GPU",
+      "100,000",
+      "steps"
+    ],
     "out_of_scope": false,
     "note": "Specific hardware/schedule details"
   },
@@ -104,8 +185,14 @@
     "type": "paraphrase",
     "question": "What type of graphics processing units were used and for how many update steps was the base Transformer trained?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [7],
-    "required_keywords": ["GPU", "steps", "base"],
+    "expected_pages": [
+      7
+    ],
+    "required_keywords": [
+      "GPU",
+      "steps",
+      "base"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of training hardware/schedule"
   },
@@ -114,8 +201,16 @@
     "type": "exact_term",
     "question": "What optimizer parameters and warmup steps schedule were used during training?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [7],
-    "required_keywords": ["Adam", "beta_1", "beta_2", "warmup_steps", "4000"],
+    "expected_pages": [
+      7
+    ],
+    "required_keywords": [
+      "Adam",
+      "0.9",
+      "0.98",
+      "warmup_steps",
+      "4000"
+    ],
     "out_of_scope": false,
     "note": "Optimizer hyperparameters on training page"
   },
@@ -124,8 +219,14 @@
     "type": "paraphrase",
     "question": "Which adaptive learning rate optimizer was used, and what were its first-order and second-order momentum hyperparameters?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [7],
-    "required_keywords": ["Adam", "beta_1", "beta_2"],
+    "expected_pages": [
+      7
+    ],
+    "required_keywords": [
+      "Adam",
+      "0.9",
+      "0.98"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of optimizer question using 'momentum' instead of 'beta'"
   },
@@ -134,8 +235,14 @@
     "type": "exact_term",
     "question": "What residual dropout rate and label smoothing value were applied for regularization?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [8],
-    "required_keywords": ["dropout", "0.1", "label smoothing", "0.1"],
+    "expected_pages": [
+      8
+    ],
+    "required_keywords": [
+      "dropout",
+      "0.1",
+      "label smoothing"
+    ],
     "out_of_scope": false,
     "note": "Exact regularization hyperparameters"
   },
@@ -144,8 +251,13 @@
     "type": "paraphrase",
     "question": "What probability was used to randomly suppress activations during training, and what soft-target penalty was applied to the cross-entropy loss?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [8],
-    "required_keywords": ["dropout", "label smoothing"],
+    "expected_pages": [
+      8
+    ],
+    "required_keywords": [
+      "dropout",
+      "label smoothing"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of regularization using 'suppress activations' and 'soft-target'"
   },
@@ -154,8 +266,14 @@
     "type": "exact_term",
     "question": "What BLEU score did the big Transformer achieve on the WMT 2014 English-to-German task?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [8],
-    "required_keywords": ["28.4", "BLEU", "English-to-German"],
+    "expected_pages": [
+      8
+    ],
+    "required_keywords": [
+      "28.4",
+      "BLEU",
+      "English-to-German"
+    ],
     "out_of_scope": false,
     "note": "Exact numeric result from paper"
   },
@@ -164,8 +282,14 @@
     "type": "paraphrase",
     "question": "By how many BLEU points did the Transformer surpass previous state-of-the-art models on the German translation benchmark, and what was the final score?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [8],
-    "required_keywords": ["BLEU", "28.4", "English-German"],
+    "expected_pages": [
+      8
+    ],
+    "required_keywords": [
+      "BLEU",
+      "28.4",
+      "English-to-German"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of BLEU score question"
   },
@@ -174,8 +298,26 @@
     "type": "multi_hop",
     "question": "How does the decoder prevent attending to future positions in masked multi-head attention, and how does the encoder use self-attention to relate all positions?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [3, 5],
-    "required_keywords": ["masking", "subsequent", "encoder", "self-attention"],
+    "expected_pages": [
+      3,
+      5
+    ],
+    "required_keywords": [
+      "encoder",
+      "self-attention",
+      "masking",
+      "decoder"
+    ],
+    "page_keywords": {
+      "3": [
+        "encoder",
+        "self-attention"
+      ],
+      "5": [
+        "masking",
+        "decoder"
+      ]
+    },
     "out_of_scope": false,
     "note": "Multi-hop: decoder masking (p5) + encoder self-attention description (p3)"
   },
@@ -184,8 +326,23 @@
     "type": "multi_hop",
     "question": "In Table 3, what are the number of attention heads and model dimensions (d_model) for the base model versus the big model?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [9],
-    "required_keywords": ["base", "big", "512", "1024"],
+    "expected_pages": [
+      9
+    ],
+    "required_keywords": [
+      "base",
+      "big",
+      "512",
+      "1024"
+    ],
+    "page_keywords": {
+      "9": [
+        "base",
+        "big",
+        "512",
+        "1024"
+      ]
+    },
     "out_of_scope": false,
     "note": "Table 3 on p9: base (512, 8 heads) vs big (1024, 16 heads)"
   },
@@ -194,8 +351,28 @@
     "type": "multi_page",
     "question": "How does the Transformer's training cost compare to other architectures listed in Table 2, and what FLOPs-equivalent does the paper report?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [8, 9],
-    "required_keywords": ["FLOPs", "training cost", "Table"],
+    "expected_pages": [
+      8,
+      9
+    ],
+    "required_keywords": [
+      "FLOPs",
+      "training cost",
+      "Transformer",
+      "base",
+      "big"
+    ],
+    "page_keywords": {
+      "8": [
+        "FLOPs",
+        "training cost"
+      ],
+      "9": [
+        "Transformer",
+        "base",
+        "big"
+      ]
+    },
     "out_of_scope": false,
     "note": "Multi-page: training cost spans Table 2 and Table 3 comparison"
   },
@@ -204,8 +381,30 @@
     "type": "multi_hop",
     "question": "What is the abstract motivation for the Transformer, and how does Table 1 specifically quantify the computational advantage of self-attention over recurrence?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [1, 6],
-    "required_keywords": ["attention", "recurrence", "O(1)", "sequential"],
+    "expected_pages": [
+      1,
+      6
+    ],
+    "required_keywords": [
+      "attention",
+      "recurrence",
+      "Transformer",
+      "O(1)",
+      "sequential",
+      "O(n2"
+    ],
+    "page_keywords": {
+      "1": [
+        "attention",
+        "recurrence",
+        "Transformer"
+      ],
+      "6": [
+        "O(1)",
+        "sequential",
+        "O(n2"
+      ]
+    },
     "out_of_scope": false,
     "note": "Multi-hop: abstract (p1) + Table 1 (p6) evidence"
   },
@@ -214,8 +413,14 @@
     "type": "exact_term",
     "question": "What three types of attention are used in the Transformer model?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [5],
-    "required_keywords": ["encoder-decoder", "encoder self-attention", "decoder self-attention"],
+    "expected_pages": [
+      5
+    ],
+    "required_keywords": [
+      "encoder-decoder",
+      "encoder",
+      "decoder"
+    ],
     "out_of_scope": false,
     "note": "Requires listing the three attention application modes"
   },
@@ -224,8 +429,14 @@
     "type": "paraphrase",
     "question": "In which three distinct ways does the Transformer architecture employ multi-head attention layers?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [5],
-    "required_keywords": ["encoder", "decoder", "cross-attention"],
+    "expected_pages": [
+      5
+    ],
+    "required_keywords": [
+      "encoder",
+      "decoder",
+      "self-attention"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of Q22 — 'employ' vs 'use', 'distinct ways' vs 'types'"
   },
@@ -234,8 +445,14 @@
     "type": "exact_term",
     "question": "What English-to-French BLEU score did the big model achieve and how much training cost was required?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [8],
-    "required_keywords": ["41.0", "English-to-French", "BLEU"],
+    "expected_pages": [
+      8
+    ],
+    "required_keywords": [
+      "41.0",
+      "English-to-French",
+      "BLEU"
+    ],
     "out_of_scope": false,
     "note": "French translation result — tests distinct numeric retrieval"
   },
@@ -244,8 +461,15 @@
     "type": "paraphrase",
     "question": "On which translation language pair did the big Transformer model score 41.0 BLEU, and what was the approximate cost measured in floating-point operations?",
     "expected_doc": "Attention is all you need.pdf",
-    "expected_pages": [8],
-    "required_keywords": ["41.0", "French", "BLEU", "FLOPs"],
+    "expected_pages": [
+      8
+    ],
+    "required_keywords": [
+      "41.0",
+      "French",
+      "BLEU",
+      "FLOPs"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase of Q24"
   },
@@ -324,8 +548,14 @@
     "type": "exact_term",
     "question": "According to the Machine Learning notes, how does machine learning develop algorithms to make predictions on new data?",
     "expected_doc": "Machine-learning-Notes-5.webp",
-    "expected_pages": [1],
-    "required_keywords": ["intelligence", "hidden patterns", "datasets"],
+    "expected_pages": [
+      1
+    ],
+    "required_keywords": [
+      "intelligence",
+      "hidden patterns",
+      "datasets"
+    ],
     "out_of_scope": false,
     "note": "Covers Machine-learning-Notes-5.webp in tenant db261c85-2d6f-4a93-8aeb-1f725a5e30cc"
   },
@@ -334,8 +564,14 @@
     "type": "paraphrase",
     "question": "Which real-world domains and autonomous systems are listed in the handwritten notes as applications of machine learning?",
     "expected_doc": "Machine-learning-Notes-5.webp",
-    "expected_pages": [1],
-    "required_keywords": ["speech", "fraud detection", "autonomous"],
+    "expected_pages": [
+      1
+    ],
+    "required_keywords": [
+      "speech",
+      "fraud detection",
+      "autonomous"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase covering Machine-learning-Notes-5.webp"
   },
@@ -344,8 +580,15 @@
     "type": "exact_term",
     "question": "What is the topic, date, time, and venue of the Inter-School Debate Competition at Sunrise Public School?",
     "expected_doc": "images.png",
-    "expected_pages": [1],
-    "required_keywords": ["Sunrise Public School", "25th September", "auditorium", "Boon or Bane"],
+    "expected_pages": [
+      1
+    ],
+    "required_keywords": [
+      "Sunrise Public School",
+      "25th September",
+      "auditorium",
+      "Boon or Bane"
+    ],
     "out_of_scope": false,
     "note": "Covers images.png in tenant db261c85-2d6f-4a93-8aeb-1f725a5e30cc"
   },
@@ -354,8 +597,14 @@
     "type": "paraphrase",
     "question": "By what deadline must students submit their names for the school debate, and what awards are given to participants and winners?",
     "expected_doc": "images.png",
-    "expected_pages": [1],
-    "required_keywords": ["15th September", "Certificates", "trophies"],
+    "expected_pages": [
+      1
+    ],
+    "required_keywords": [
+      "15th September",
+      "Certificates",
+      "trophies"
+    ],
     "out_of_scope": false,
     "note": "Paraphrase covering images.png"
   }

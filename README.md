@@ -142,9 +142,39 @@ python evaluate_rag.py --compare
 # Run single configuration evaluation (e.g. threshold 0.30 with reranking)
 python evaluate_rag.py --threshold 0.30 --rerank
 
-# Run the complete automated pytest suite (15 tests covering Issues 1, 2, and 3)
+# Run the complete automated pytest suite
 pytest tests/ -v
+
+# Run the harder 36-question multi-document benchmark
+python evaluate_rag_harder.py --compare --tenant <tenant-id>
 ```
+
+### 5. Harder Evaluation Benchmark (`evaluate_rag_harder.py`) & Before/After Comparison
+
+To address saturation in the 15-question baseline benchmark, `evaluate_rag_harder.py` evaluates **36 questions** (`29` in-scope, `7` out-of-scope) from `eval_dataset_harder.json` across **all 3 tenant documents** (`Attention is all you need.pdf`, `Machine-learning-Notes-5.webp`, `images.png`), covering `exact_term`, `paraphrase`, `multi_hop`, `multi_page`, and `out_of_scope` queries.
+
+- **Scoring Rules**:
+  - **Baseline (`evaluate_rag.py`)**: Page-only hit (`page in expected_pages`). No document-source check, keyword check, or multi-page completeness check.
+  - **Harder (`evaluate_rag_harder.py`)**:
+    - `Hit@1` / `Hit@4` / `MRR`: Requires both matching `expected_doc` and `expected_pages`.
+    - `KW@4`: Single-page questions require **all** `required_keywords` on a matching chunk in the top 4; `multi_hop` and `multi_page` questions require **all** `page_keywords` on **every** required page in the top 4.
+    - `Evidence`: Percentage of multi-page/multi-hop questions (`Q09`, `Q18`, `Q19`, `Q20`, `Q21`) with keyword-validated evidence on every required page in the top 4.
+
+#### Observed Before/After Results (Same Tenant `db261c85-2d6f-4a93-8aeb-1f725a5e30cc`)
+
+| Threshold | Rerank | Baseline `Hit@1` | Harder `Hit@1` | Baseline `Hit@4` | Harder `Hit@4` | Baseline `MRR` | Harder `MRR` | Baseline `OOS` | Harder `OOS` | Harder `KW@4` | Harder `Evidence` | Harder `Latency` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **0.20** | OFF | 60.00% | 24.1% | 60.00% | 24.1% | 0.6000 | 0.241 | 100.00% | 100.0% | 20.7% | 0.0% | 914ms |
+| **0.30** | OFF | 100.00% | **96.6%** | 100.00% | 96.6% | 1.0000 | 0.966 | 100.00% | 100.0% | **72.4%** | **20.0%** | **464ms** |
+| **0.40** | OFF | 100.00% | **96.6%** | 100.00% | 96.6% | 1.0000 | 0.966 | 100.00% | 100.0% | **72.4%** | **20.0%** | **465ms** |
+| **0.20** | ON | 60.00% | 24.1% | 60.00% | 24.1% | 0.6000 | 0.241 | 100.00% | 100.0% | 20.7% | 0.0% | 1372ms |
+| **0.30** | ON | 100.00% | 89.7% | 100.00% | 96.6% | 1.0000 | 0.931 | 100.00% | 100.0% | 69.0% | 0.0% | 3239ms |
+| **0.40** | ON | 100.00% | 93.1% | 100.00% | **100.0%** | 1.0000 | 0.966 | 100.00% | 100.0% | **72.4%** | 0.0% | 2193ms |
+
+#### Retrieval Findings
+- **Baseline saturation masked gaps**: At `0.30` and `0.40`, `evaluate_rag.py` scored `100.00%` everywhere, hiding content misses and multi-page trade-offs.
+- **Cohere reranking did not improve overall harder metrics**: While Cohere `ON` lifted page-only `Hit@4` at `0.40` from `96.6%` to `100.0%`, it regressed `Hit@1` (`96.6% -> 89.7%` at `0.30`; `96.6% -> 93.1%` at `0.40`), dropped `KW@4` at `0.30` (`72.4% -> 69.0%`), and dropped multi-page `Evidence` from `20.0%` (`OFF`) to `0.0%` (`ON`) by concentrating top-4 slots on a single page, while increasing latency ~4.7×–7× (`464ms -> 3239ms` at `0.30`; `465ms -> 2193ms` at `0.40`).
+- **Content & multi-page gap**: Even with `Hit@4` at `96.6%–100.0%`, `KW@4` peaks at `72.4%` and `Evidence` at `20.0%`, showing that top-4 chunks often miss required answer keywords or the second page needed for multi-hop/multi-page synthesis.
 
 ---
 
