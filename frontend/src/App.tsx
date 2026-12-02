@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { formatNumberedCitations } from './citations';
 import { auth, onAuthStateChanged, signOut, User } from './firebase';
 import { AuthPage } from './components/AuthPage';
 import {
@@ -405,17 +406,17 @@ export default function App() {
 
       const data = await res.json();
       if (res.ok) {
-        const retrievedSources = data.sources || data.retrieved_chunks || [];
+        const citedSources = Array.isArray(data.sources) ? data.sources : [];
         const aiMsg: ChatMessage = {
           id: String(Date.now() + 1),
           sender: 'ai',
           text: data.answer || 'No response generated.',
-          sources: retrievedSources,
+          sources: citedSources,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         };
         setMessages((prev) => [...prev, aiMsg]);
-        if (retrievedSources.length > 0) {
-          setActiveSelectedChunk(retrievedSources[0]);
+        if (citedSources.length > 0) {
+          setActiveSelectedChunk(citedSources[0]);
         }
       } else {
         const errorMsgText: ChatMessage = {
@@ -1055,54 +1056,60 @@ export default function App() {
                       </div>
                     )}
 
-                    <div
-                      style={{
-                        background: msg.sender === 'student' ? '#6366F1' : '#1E293B',
-                        color: '#F8FAFC',
-                        padding: '14px 18px',
-                        borderRadius: msg.sender === 'student' ? '14px 14px 2px 14px' : '2px 14px 14px 14px',
-                        border: msg.sender === 'student' ? 'none' : '1px solid #334155',
-                        fontSize: '14px',
-                        lineHeight: 1.6,
-                      }}
-                    >
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.text}</ReactMarkdown>
+                    {(() => {
+                      const isAi = msg.sender === 'ai';
+                      const { formattedText, uniqueSources } = isAi
+                        ? formatNumberedCitations(msg.text, msg.sources || [])
+                        : { formattedText: msg.text, uniqueSources: [] };
+                      return (
+                        <div
+                          style={{
+                            background: msg.sender === 'student' ? '#6366F1' : '#1E293B',
+                            color: '#F8FAFC',
+                            padding: '14px 18px',
+                            borderRadius: msg.sender === 'student' ? '14px 14px 2px 14px' : '2px 14px 14px 14px',
+                            border: msg.sender === 'student' ? 'none' : '1px solid #334155',
+                            fontSize: '14px',
+                            lineHeight: 1.6,
+                          }}
+                        >
+                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{formattedText}</ReactMarkdown>
 
-                      {/* Source Citations Badges */}
-                      {msg.sources && msg.sources.length > 0 && (
-                        <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid #334155' }}>
-                          <span style={{ fontSize: '11px', fontWeight: 600, color: '#94A3B8', display: 'block', marginBottom: '6px' }}>
-                            Sources ({msg.sources.length}):
-                          </span>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                            {msg.sources.map((s, idx) => (
+                          {/* Source Citations Badges */}
+                          {uniqueSources.length > 0 && (
+                            <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid #334155' }}>
+                              <span style={{ fontSize: '11px', fontWeight: 600, color: '#94A3B8', display: 'block', marginBottom: '6px' }}>
+                                Cited Sources ({uniqueSources.length}):
+                              </span>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                                {uniqueSources.map((s, idx) => (
+                                  <button
+                                    key={`${s.source}-${s.page}`}
+                                    onClick={() => setActiveSelectedChunk(s)}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      background: 'rgba(99, 102, 241, 0.15)',
+                                      border: '1px solid rgba(99, 102, 241, 0.3)',
+                                      padding: '3px 8px',
+                                      borderRadius: '5px',
+                                      fontSize: '11px',
+                                      color: '#C7D2FE',
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    <FileText size={11} /> [{idx + 1}] {s.source} (p. {s.page})
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Copy Button */}
+                          {isAi && (
+                            <div style={{ marginTop: '8px', display: 'flex', justifyContent: 'flex-end' }}>
                               <button
-                                key={idx}
-                                onClick={() => setActiveSelectedChunk(s)}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  background: 'rgba(99, 102, 241, 0.15)',
-                                  border: '1px solid rgba(99, 102, 241, 0.3)',
-                                  padding: '3px 8px',
-                                  borderRadius: '5px',
-                                  fontSize: '11px',
-                                  color: '#C7D2FE',
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                <FileText size={11} /> {s.source} (p. {s.page})
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Copy Button */}
-                      {msg.sender === 'ai' && (
-                        <div style={{ marginTop: '8px', display: 'flex', justifyContent: 'flex-end' }}>
-                          <button
                             onClick={() => copyToClipboard(msg.text, msg.id)}
                             style={{
                               background: 'transparent',
@@ -1121,6 +1128,8 @@ export default function App() {
                         </div>
                       )}
                     </div>
+                      );
+                    })()}
                   </div>
                 </div>
               ))}

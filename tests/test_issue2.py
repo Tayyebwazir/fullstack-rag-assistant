@@ -45,7 +45,7 @@ def test_ask_and_stream_endpoints_work_for_rag_queries():
     app.dependency_overrides[get_current_user] = lambda: mock_user
 
     mock_gemini_resp = MagicMock()
-    mock_gemini_resp.text = "The Transformer model uses multi-head self-attention."
+    mock_gemini_resp.text = "The Transformer model uses multi-head self-attention [Document: paper.pdf | Page: 1]."
 
     mock_client = MagicMock()
     mock_client.models.generate_content.return_value = mock_gemini_resp

@@ -76,7 +76,7 @@ def test_ask_and_stream_endpoints():
     app.dependency_overrides[get_current_user] = lambda: mock_user
 
     mock_gemini_resp = MagicMock()
-    mock_gemini_resp.text = "Self-attention allows modeling dependencies without recurrence."
+    mock_gemini_resp.text = "Self-attention allows modeling dependencies without recurrence [Document: test.pdf | Page: 1]."
 
     with patch("app.dependencies.resolve_authorized_user", return_value=(mock_record, "test_tenant", None)), \
          patch("app.routers.chat.resolve_authorized_user", return_value=(mock_record, "test_tenant", None)), \

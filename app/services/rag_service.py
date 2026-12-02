@@ -1,3 +1,5 @@
+import re
+
 from app.config import (
     DISTANCE_THRESHOLD,
     GENERATION_MODEL,
@@ -16,9 +18,87 @@ Rules:
 1. Answer questions ONLY using the provided context.
 2. Do not use outside knowledge.
 3. If the context does not contain the answer, say: "I don't know based on the provided documents."
-4. Always cite the source document and page number.
-5. Do not invent information or citations.
+4. Always cite the supporting source document name and page number inline using the exact format [Document: <name> | Page: <number>] for every claim you make.
+5. Only cite document names and page numbers that appear in the provided context. Do not invent information or citations.
 """
+
+_REFUSAL_PHRASES = (
+    "i don't know",
+    "do not know",
+    "could not find relevant information",
+    "context does not contain",
+)
+
+_CITATION_PATTERNS = (
+    # [Document: foo.pdf | Page: 4]
+    re.compile(r"\[\s*Document\s*:\s*([^|\]]+?)\s*\|\s*Pages?\s*:\s*(\d+|N/?A)\s*\]", re.IGNORECASE),
+    # (foo.pdf, p. 4) or [foo.pdf, page 4]
+    re.compile(r"[\(\[]\s*([^\[\]\(\),]+?\.[a-zA-Z0-9]{2,5})\s*,\s*(?:p\.?|page)\s*(\d+)\s*[\)\]]", re.IGNORECASE),
+    # foo.pdf (p. 4) or foo.pdf (Page 4)
+    re.compile(r"([A-Za-z0-9_.\- ]+?\.[a-zA-Z0-9]{2,5})\s*\(\s*(?:p\.?|page)\s*(\d+)\s*\)", re.IGNORECASE),
+)
+
+
+def _norm_page(page: object) -> str:
+    return str(page).strip().lower()
+
+
+def _format_source_entry(chunk: dict) -> dict:
+    return {
+        "source": chunk["source"],
+        "page": chunk["page"],
+        "chunk_index": chunk.get("chunk_index", 0),
+        "content": chunk.get("content", ""),
+    }
+
+
+def extract_validated_citations(
+    answer_text: str,
+    selected_chunks: list[dict],
+) -> list[dict]:
+    """
+    Extracts citations from answer_text and validates each (source, page) pair
+    against selected_chunks to prevent fabricated document names or page numbers.
+
+    - Refusal / "I don't know" answers return [].
+    - Answers without validated citation markers return [] (never fall back to
+      uncited retrieved chunks).
+    - Answers with citation markers return ONLY validated cited chunks.
+    """
+    if not answer_text or not selected_chunks:
+        return []
+
+    lowered = answer_text.lower()
+    if any(phrase in lowered for phrase in _REFUSAL_PHRASES):
+        return []
+
+    valid_lookup: dict[tuple[str, str], dict] = {}
+    for chunk in selected_chunks:
+        src = str(chunk.get("source", "")).strip()
+        if not src:
+            continue
+        key = (src.lower(), _norm_page(chunk.get("page", "")))
+        if key not in valid_lookup:
+            valid_lookup[key] = chunk
+
+    matches: list[tuple[int, str, str]] = []
+    for pattern in _CITATION_PATTERNS:
+        for m in pattern.finditer(answer_text):
+            matches.append((m.start(), m.group(1).strip(), m.group(2).strip()))
+
+    if not matches:
+        return []
+
+    matches.sort(key=lambda item: item[0])
+    validated: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for _, cited_src, cited_page in matches:
+        key = (cited_src.lower(), _norm_page(cited_page))
+        if key in valid_lookup and key not in seen_keys:
+            seen_keys.add(key)
+            validated.append(_format_source_entry(valid_lookup[key]))
+
+    return validated
 
 
 def get_greeting_prompt(question: str) -> str:
@@ -137,9 +217,15 @@ def answer_question(
         model=GENERATION_MODEL,
         contents=pipeline_result["prompt"],
     )
+    answer_text = response.text or "No answer generated"
+    validated_sources = extract_validated_citations(
+        answer_text,
+        pipeline_result["selected_chunks"],
+    )
     return {
-        "answer": response.text or "No answer generated",
-        "sources": pipeline_result["sources"],
+        "answer": answer_text,
+        "sources": validated_sources,
+        "retrieved_chunks": pipeline_result["selected_chunks"],
     }
 
 
@@ -161,7 +247,7 @@ def stream_answer_question(
         for chunk in stream:
             if chunk.text:
                 yield {"type": "token", "token": chunk.text}
-        yield {"type": "done"}
+        yield {"type": "done", "sources": []}
         return
 
     pipeline_result = prepare_rag_pipeline(
@@ -181,15 +267,21 @@ def stream_answer_question(
             "type": "token",
             "token": "I could not find relevant information in the ingested document.",
         }
-        yield {"type": "done"}
+        yield {"type": "done", "sources": []}
         return
 
     stream = client.models.generate_content_stream(
         model=GENERATION_MODEL,
         contents=pipeline_result["prompt"],
     )
+    full_answer_parts: list[str] = []
     for chunk in stream:
         if chunk.text:
+            full_answer_parts.append(chunk.text)
             yield {"type": "token", "token": chunk.text}
 
-    yield {"type": "done"}
+    validated_sources = extract_validated_citations(
+        "".join(full_answer_parts),
+        pipeline_result["selected_chunks"],
+    )
+    yield {"type": "done", "sources": validated_sources}
