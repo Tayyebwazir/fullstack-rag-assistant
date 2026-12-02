@@ -2,7 +2,7 @@
 RAG Harder Evaluation Script — Feature: feature/harder-evaluation
 
 Improvements over the baseline evaluate_rag.py:
-  - Loads questions from eval_dataset_harder.json (29 in-scope + 7 out-of-scope = 36 total)
+  - Loads questions from eval_dataset_harder.json (29 in-scope + 10 out-of-scope = 39 total)
   - Question types: exact_term, paraphrase, multi_hop, multi_page, out_of_scope
   - Hit detection: document name + page hit + answer-content keyword match
   - Multi-hop/multi-page: measures full evidence retrieval (all required pages found)
@@ -88,9 +88,9 @@ def load_eval_dataset(path: Path) -> list[dict]:
 
 def validate_dataset_counts(
     dataset: list[dict],
-    expected_total: int = 36,
+    expected_total: int = 39,
     expected_in_scope: int = 29,
-    expected_oos: int = 7,
+    expected_oos: int = 10,
 ) -> None:
     """Validates exact question counts (total, in-scope, out-of-scope) and unique IDs."""
     ids = [item["id"] for item in dataset]
@@ -935,6 +935,8 @@ def main():
 
     dataset_path = Path(args.dataset)
     eval_set = load_eval_dataset(dataset_path)
+    if dataset_path.resolve() == DEFAULT_DATASET_PATH.resolve():
+        validate_dataset_counts(eval_set)
     print(f"[+] Loaded {len(eval_set)} evaluation questions from '{dataset_path.name}'", flush=True)
 
     tenant = resolve_tenant(args.tenant, allow_new=args.ingest)

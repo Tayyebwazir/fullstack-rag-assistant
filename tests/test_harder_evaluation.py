@@ -175,11 +175,11 @@ class TestDatasetLoading:
     """Tests for load_eval_dataset."""
 
     def test_loads_harder_dataset_file(self):
-        """The default harder dataset must load exactly 36 questions."""
+        """The default harder dataset must load exactly 39 questions."""
         if not DEFAULT_DATASET_PATH.exists():
             pytest.skip(f"Dataset file not found: {DEFAULT_DATASET_PATH}")
         dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
-        assert len(dataset) == 36, f"Expected 36 questions, got {len(dataset)}"
+        assert len(dataset) == 39, f"Expected 39 questions, got {len(dataset)}"
 
     def test_dataset_has_required_fields(self):
         """Every question must have id, question, out_of_scope fields."""
@@ -227,14 +227,14 @@ class TestDatasetLoading:
                         assert k.lower() not in generic_tokens, f"Q{item['id']} page {page} has generic keyword: {k!r}"
 
     def test_dataset_in_scope_count(self):
-        """Dataset must have exactly 29 in-scope and 7 out-of-scope questions (36 total)."""
+        """Dataset must have exactly 29 in-scope and 10 out-of-scope questions (39 total)."""
         if not DEFAULT_DATASET_PATH.exists():
             pytest.skip("Dataset file missing")
         dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
         in_scope = [q for q in dataset if not q.get("out_of_scope")]
         oos = [q for q in dataset if q.get("out_of_scope")]
         assert len(in_scope) == 29, f"Expected 29 in-scope questions, got {len(in_scope)}"
-        assert len(oos) == 7, f"Expected 7 out-of-scope questions, got {len(oos)}"
+        assert len(oos) == 10, f"Expected 10 out-of-scope questions, got {len(oos)}"
         validate_dataset_counts(dataset)
 
     def test_dataset_question_ids_are_unique(self):
@@ -244,7 +244,22 @@ class TestDatasetLoading:
         dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
         ids = [q["id"] for q in dataset]
         assert len(ids) == len(set(ids)), f"Duplicate question IDs found: {ids}"
-        assert ids == list(range(1, 37))
+        assert ids == list(range(1, 40))
+
+    def test_review_feedback_dataset_cases(self):
+        """Review fixes stay explicit: single-page Q19, no prompt leaks, and ML-adjacent OOS cases."""
+        dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
+        by_id = {item["id"]: item for item in dataset}
+        assert by_id[19]["type"] not in ("multi_hop", "multi_page")
+        assert "page_keywords" not in by_id[19]
+        assert "square root" not in by_id[2]["question"].lower()
+        assert "28.4" not in by_id[17]["question"] and "bleu" not in by_id[17]["question"].lower()
+        assert "41.0" not in by_id[25]["question"]
+        assert "higher" not in by_id[25]["question"].lower()
+        ml_oos = [item for item in dataset if item["id"] >= 37]
+        assert len(ml_oos) == 3
+        assert all(item["out_of_scope"] for item in ml_oos)
+        assert any("optimizer" in item["question"].lower() and "bert" in item["question"].lower() for item in ml_oos)
 
     def test_duplicate_question_id_rejected(self, tmp_path):
         """load_eval_dataset and validate_dataset_counts must fail on duplicate question IDs."""
@@ -262,12 +277,12 @@ class TestDatasetLoading:
     def test_missing_or_extra_questions_rejected(self):
         """validate_dataset_counts must fail when questions are missing or added unexpectedly."""
         dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
-        # Missing 1 question (35 total)
-        with pytest.raises(AssertionError, match="Expected exactly 36 questions, got 35"):
+        # Missing 1 question (38 total)
+        with pytest.raises(AssertionError, match="Expected exactly 39 questions, got 38"):
             validate_dataset_counts(dataset[:-1])
-        # Extra unexpected question (37 total)
-        extra = dataset + [{"id": 37, "question": "Extra Q", "out_of_scope": False}]
-        with pytest.raises(AssertionError, match="Expected exactly 36 questions, got 37"):
+        # Extra unexpected question (40 total)
+        extra = dataset + [{"id": 40, "question": "Extra Q", "out_of_scope": False}]
+        with pytest.raises(AssertionError, match="Expected exactly 39 questions, got 40"):
             validate_dataset_counts(extra)
 
     def test_missing_dataset_raises_file_not_found(self, tmp_path):
@@ -868,6 +883,51 @@ class TestMultiHopEvidence:
             assert metrics["complete_evidence_rate"] == pytest.approx(0.0)
             assert metrics["keyword_validated_hit_at_4"] == pytest.approx(0.0)
 
+    def test_every_required_page_must_have_keyword_evidence_within_top_four(self):
+        """A fifth-ranked chunk cannot complete multi-page evidence coverage."""
+        chunks = [
+            {"source": "Attention is all you need.pdf", "page": 2, "content": "sequential parallelization"},
+            {"source": "Attention is all you need.pdf", "page": 6, "content": "O(1) path length"},
+            {"source": "Attention is all you need.pdf", "page": 2, "content": "more sequential text"},
+            {"source": "Attention is all you need.pdf", "page": 6, "content": "more path length text"},
+            {"source": "Attention is all you need.pdf", "page": 9, "content": "unrelated"},
+            {"source": "Attention is all you need.pdf", "page": 8, "content": "training cost FLOPs"},
+        ]
+
+        def mock_pipeline(**kwargs):
+            return {
+                "has_chunks": True,
+                "chunks": chunks,
+                "reranked": [],
+                "selected_chunks": chunks,
+                "context": "...",
+                "prompt": "",
+                "sources": chunks,
+            }
+
+        query = [{
+            "id": 900,
+            "type": "multi_page",
+            "question": "Evidence on page 2 and page 8",
+            "expected_doc": "Attention is all you need.pdf",
+            "expected_pages": [2, 8],
+            "required_keywords": ["sequential", "training cost", "FLOPs"],
+            "page_keywords": {"2": ["sequential", "parallelization"], "8": ["training cost", "FLOPs"]},
+            "out_of_scope": False,
+        }]
+
+        with patch("evaluate_rag_harder.prepare_rag_pipeline", side_effect=mock_pipeline):
+            metrics = evaluate_single_configuration(
+                tenant_id="test-tenant",
+                eval_set=query,
+                distance_threshold=0.30,
+                use_rerank=False,
+                verbose=False,
+                print_summary=False,
+            )
+        assert metrics["complete_evidence_rate"] == pytest.approx(0.0)
+        assert metrics["keyword_validated_hit_at_4"] == pytest.approx(0.0)
+
 
 # ---------------------------------------------------------------------------
 # 8. All 6 configurations
@@ -1104,8 +1164,8 @@ class TestSummaryOutput:
         metrics = {
             "total": 32,
             "in_scope_total": 25,
-            "out_of_scope_total": 7,
-            "out_of_scope_rejected": 7,
+            "out_of_scope_total": 10,
+            "out_of_scope_rejected": 10,
             "hit_at_1": 72.0,
             "hit_at_4": 88.0,
             "mrr": 0.812,

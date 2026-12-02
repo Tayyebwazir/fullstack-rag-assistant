@@ -18,7 +18,7 @@
   {
     "id": 2,
     "type": "paraphrase",
-    "question": "How does the Transformer compute attention scores between queries, keys, and values by scaling with the square root of the key dimension?",
+    "question": "How are interactions between queries, keys, and values scored and normalized before they are used to combine representations?",
     "expected_doc": "Attention is all you need.pdf",
     "expected_pages": [
       4
@@ -280,7 +280,7 @@
   {
     "id": 17,
     "type": "paraphrase",
-    "question": "By how many BLEU points did the Transformer surpass previous state-of-the-art models on the German translation benchmark, and what was the final score?",
+    "question": "How did the larger system perform on the benchmark involving German translation, and how did it compare with earlier systems?",
     "expected_doc": "Attention is all you need.pdf",
     "expected_pages": [
       8
@@ -323,7 +323,7 @@
   },
   {
     "id": 19,
-    "type": "multi_hop",
+    "type": "exact_term",
     "question": "In Table 3, what are the number of attention heads and model dimensions (d_model) for the base model versus the big model?",
     "expected_doc": "Attention is all you need.pdf",
     "expected_pages": [
@@ -335,16 +335,8 @@
       "512",
       "1024"
     ],
-    "page_keywords": {
-      "9": [
-        "base",
-        "big",
-        "512",
-        "1024"
-      ]
-    },
     "out_of_scope": false,
-    "note": "Table 3 on p9: base (512, 8 heads) vs big (1024, 16 heads)"
+    "note": "Single-page lookup in Table 3 on p9: base (512, 8 heads) vs big (1024, 16 heads)"
   },
   {
     "id": 20,
@@ -459,7 +451,7 @@
   {
     "id": 25,
     "type": "paraphrase",
-    "question": "On which translation language pair did the big Transformer model score 41.0 BLEU, and what was the approximate cost measured in floating-point operations?",
+    "question": "Which translation task was associated with the larger system's reported result, and what compute cost was listed for that experiment?",
     "expected_doc": "Attention is all you need.pdf",
     "expected_pages": [
       8
@@ -607,5 +599,35 @@
     ],
     "out_of_scope": false,
     "note": "Paraphrase covering images.png"
+  },
+  {
+    "id": 37,
+    "type": "out_of_scope",
+    "question": "Which optimizer does BERT use?",
+    "expected_doc": null,
+    "expected_pages": [],
+    "required_keywords": [],
+    "out_of_scope": true,
+    "note": "Machine-learning adjacent: asks about BERT, which is not covered by the evaluation documents"
+  },
+  {
+    "id": 38,
+    "type": "out_of_scope",
+    "question": "What masking strategy does BERT use during pre-training, and what percentage of tokens are selected?",
+    "expected_doc": null,
+    "expected_pages": [],
+    "required_keywords": [],
+    "out_of_scope": true,
+    "note": "Machine-learning adjacent: BERT-specific pre-training details are out of scope"
+  },
+  {
+    "id": 39,
+    "type": "out_of_scope",
+    "question": "Which activation function is used in the original BERT feed-forward layers?",
+    "expected_doc": null,
+    "expected_pages": [],
+    "required_keywords": [],
+    "out_of_scope": true,
+    "note": "Machine-learning adjacent: asks about BERT architecture details absent from the evaluation documents"
   }
 ]
