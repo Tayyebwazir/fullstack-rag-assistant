@@ -339,6 +339,10 @@ def print_evaluation_summary(metrics: dict):
 # Single Configuration Evaluator
 # ---------------------------------------------------------------------------
 
+class CohereBenchmarkError(RuntimeError):
+    """A requested rerank run could not be measured."""
+
+
 def evaluate_single_configuration(
     tenant_id: str,
     eval_set: list[dict],
@@ -350,6 +354,7 @@ def evaluate_single_configuration(
     search_mode: str = "vector",
     alpha: float = HYBRID_ALPHA,
     hybrid_score_threshold: float = HYBRID_SCORE_THRESHOLD,
+    require_live_rerank: bool = False,
 ) -> dict:
     """
     Evaluates one configuration (threshold + reranking) across the provided eval_set.
@@ -362,7 +367,7 @@ def evaluate_single_configuration(
     Multi-hop/multi-page questions additionally track complete evidence coverage.
     """
     if use_rerank and not verify_cohere_functional():
-        raise RuntimeError(
+        raise CohereBenchmarkError(
             "Cohere API is unavailable or COHERE_API_KEY is missing/invalid. "
             "Cannot report fallback results as successful reranking."
         )
@@ -374,6 +379,7 @@ def evaluate_single_configuration(
     oos_total = 0
     oos_rejected = 0
     failed_questions: list[dict] = []
+    question_results: list[dict] = []
 
     for item in eval_set:
         qid = item["id"]
@@ -398,6 +404,10 @@ def evaluate_single_configuration(
             pipeline_kwargs["alpha"] = alpha
             pipeline_kwargs["hybrid_score_threshold"] = hybrid_score_threshold
         pipeline_result = prepare_rag_pipeline(**pipeline_kwargs)
+        if require_live_rerank and use_rerank and pipeline_result["has_chunks"]:
+            reranked = pipeline_result["reranked"]
+            if not reranked or any("relevance_score" not in chunk for chunk in reranked):
+                raise CohereBenchmarkError(f"Cohere returned fallback results for Q{qid}.")
         elapsed_ms = (time.perf_counter() - t0) * 1000
         latencies_ms.append(elapsed_ms)
 
@@ -408,6 +418,7 @@ def evaluate_single_configuration(
         if is_oos:
             oos_total += 1
             correctly_rejected = not pipeline_result["has_chunks"]
+            question_results.append({"id": qid, "passed": correctly_rejected})
             if correctly_rejected:
                 oos_rejected += 1
             if verbose:
@@ -431,6 +442,7 @@ def evaluate_single_configuration(
 
             # Keyword-validated: at least one chunk has page+doc+keyword match
             kw_ok = first_hit_rank is not None
+            question_results.append({"id": qid, "passed": kw_ok})
             keyword_hits.append(kw_ok)
 
             # Evidence coverage (for multi_hop and multi_page)
@@ -493,6 +505,7 @@ def evaluate_single_configuration(
     metrics["search_mode"] = search_mode
     metrics["alpha"] = alpha if search_mode == "hybrid" else None
     metrics["failed_questions"] = failed_questions
+    metrics["question_results"] = question_results
 
     if print_summary:
         print_evaluation_summary(metrics)
@@ -719,22 +732,38 @@ def run_evaluation(
     )
 
 
+def print_question_level_comparison(results: list[dict], eval_set: list[dict]) -> None:
+    """Prints pass/fail outcomes for every question ID in the evaluated dataset."""
+    question_ids = [item["id"] for item in eval_set]
+    if not question_ids:
+        return
+
+    print("\nQuestion-Level Comparison (✓ pass, ✗ fail, — not measured)")
+    print("| Configuration | " + " | ".join(f"Q{qid:02d}" if isinstance(qid, int) else f"Q{qid}" for qid in question_ids) + " |")
+    print("|---|" + "---|" * len(question_ids))
+    for result in results:
+        alpha = f" α={result['alpha']:.2f}" if result.get("alpha") is not None else ""
+        label = (
+            f"{result['search_mode']}{alpha} | d={result['threshold']:.2f}"
+            f" | Cohere {result['reranking']}"
+        )
+        outcomes = {item["id"]: item["passed"] for item in result.get("question_results", [])}
+        cells = ["✓" if outcomes.get(qid) is True else "✗" if outcomes.get(qid) is False else "—" for qid in question_ids]
+        print(f"| {label} | " + " | ".join(cells) + " |")
+
+
 def run_hybrid_comparison(
     tenant_id: str,
     eval_set: list[dict],
     top_k: int = RERANK_TOP_K,
     distance_threshold: float = 0.40,
 ) -> list[dict]:
-    """Compares vector-only baselines (0.30 & 0.40) against hybrid search (alpha=0.25, 0.50, 0.75) with rerank OFF/ON."""
+    """Compares vector and hybrid search at the same distance threshold."""
     configs = [
-        ("vector", None, 0.30, False),
-        ("vector", None, 0.30, True),
-        ("vector", None, 0.40, False),
-        ("vector", None, 0.40, True),
+        (mode, alpha, use_rerank)
+        for use_rerank in (False, True)
+        for mode, alpha in [("vector", None), *(("hybrid", a) for a in HYBRID_ALPHAS)]
     ]
-    for a in HYBRID_ALPHAS:
-        configs.append(("hybrid", a, distance_threshold, False))
-        configs.append(("hybrid", a, distance_threshold, True))
 
     print(f"\n{'=' * 105}", flush=True)
     print(" VECTOR-ONLY VS HYBRID SEARCH (BM25 + VECTOR) COMPARISON", flush=True)
@@ -743,38 +772,44 @@ def run_hybrid_comparison(
     print(f"{'=' * 105}\n", flush=True)
 
     results = []
-    for mode, alpha_val, thresh, use_rerank in configs:
+    for mode, alpha_val, use_rerank in configs:
         label = f"mode={mode}" + (f" alpha={alpha_val:.2f}" if alpha_val is not None else "")
-        print(f"\n--- Config: {label} | max_dist={thresh:.2f} | Cohere={'ON' if use_rerank else 'OFF'} ---", flush=True)
-        res = evaluate_single_configuration(
-            tenant_id=tenant_id,
-            eval_set=eval_set,
-            distance_threshold=thresh,
-            use_rerank=use_rerank,
-            top_k=top_k,
-            verbose=True,
-            print_summary=False,
-            search_mode=mode,
-            alpha=alpha_val if alpha_val is not None else HYBRID_ALPHA,
-        )
+        print(f"\n--- Config: {label} | max_dist={distance_threshold:.2f} | Cohere={'ON' if use_rerank else 'OFF'} ---", flush=True)
+        try:
+            res = evaluate_single_configuration(
+                tenant_id=tenant_id,
+                eval_set=eval_set,
+                distance_threshold=distance_threshold,
+                use_rerank=use_rerank,
+                top_k=top_k,
+                verbose=True,
+                print_summary=False,
+                search_mode=mode,
+                alpha=alpha_val if alpha_val is not None else HYBRID_ALPHA,
+                require_live_rerank=True,
+            )
+        except CohereBenchmarkError as exc:
+            print(f"[!] {label} | Cohere=ON: {exc}", flush=True)
+            continue
         results.append(res)
 
     print("\n" + "=" * 112)
     print(" VECTOR-ONLY VS HYBRID SEARCH — COMPARISON TABLE")
     print("=" * 112)
-    print("| Mode   | Alpha | MaxDist | Rerank | Hit@1 | Hit@4 | MRR   | OOS Reject | Evidence | Avg Latency | Q15 |")
-    print("|--------|-------|---------|--------|-------|-------|-------|------------|----------|-------------|-----|")
+    print("| Mode   | Alpha | MaxDist | Rerank | Hit@1 | Hit@4 | MRR   | KW@4 | OOS Reject | Evidence | Avg Latency |")
+    print("|--------|-------|---------|--------|-------|-------|-------|------|------------|----------|-------------|")
     for r in results:
         alpha_str = f"{r['alpha']:.2f}" if r.get("alpha") is not None else "N/A  "
+        kw = f"{r['keyword_validated_hit_at_4']:.1f}%" if r["keyword_validated_hit_at_4"] is not None else "N/A"
         ev = f"{r['complete_evidence_rate']:.1f}%" if r["complete_evidence_rate"] is not None else "N/A"
         lat = f"{r['avg_latency_ms']:.0f}ms" if r["avg_latency_ms"] is not None else "N/A"
-        q15_failed = any(fq["id"] == 15 for fq in r.get("failed_questions", []))
-        q15_str = "✗" if q15_failed else "✓"
         print(
             f"| {r['search_mode']:6s} | {alpha_str:5s} | {r['threshold']:.2f}    | {r['reranking']:6s} "
             f"| {r['hit_at_1']:5.1f}% | {r['hit_at_4']:5.1f}% | {r['mrr']:.3f} "
-            f"| {r['rejection_rate']:9.1f}% | {ev:8s} | {lat:11s} | {q15_str:3s} |"
+            f"| {kw:5s} | {r['rejection_rate']:9.1f}% | {ev:8s} | {lat:11s} |"
         )
+    if results:
+        print_question_level_comparison(results, eval_set)
     print("=" * 112 + "\n")
     return results
 
@@ -972,7 +1007,7 @@ def main():
     )
     parser.add_argument(
         "--compare-hybrid", action="store_true",
-        help="Compare vector-only (0.30, 0.40) vs hybrid (alpha 0.25, 0.50, 0.75) with rerank OFF/ON"
+        help="Compare vector vs hybrid (alpha 0.25, 0.50, 0.75) at the same threshold with rerank OFF/ON"
     )
     parser.add_argument(
         "--compare-chunking", action="store_true",
@@ -1005,8 +1040,8 @@ def main():
                 source_tenant_id=tenant,
                 eval_set=eval_set,
                 top_k=args.top_k,
-                distance_threshold=args.threshold if args.threshold != DISTANCE_THRESHOLD else 0.40,
-                search_mode=args.search_mode if args.search_mode != SEARCH_MODE else "hybrid",
+                distance_threshold=args.threshold,
+                search_mode=args.search_mode,
                 alpha=args.alpha,
                 use_rerank=args.rerank,
             )
@@ -1015,7 +1050,7 @@ def main():
                 tenant_id=tenant,
                 eval_set=eval_set,
                 top_k=args.top_k,
-                distance_threshold=args.threshold if args.threshold != DISTANCE_THRESHOLD else 0.40,
+                distance_threshold=args.threshold,
             )
         elif args.compare:
             run_comparison(tenant_id=tenant, eval_set=eval_set, top_k=args.top_k)

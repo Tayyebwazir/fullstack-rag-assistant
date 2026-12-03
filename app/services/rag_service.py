@@ -48,26 +48,21 @@ def prepare_rag_pipeline(
     Used by /ask, /ask-stream, and evaluation workflows.
     """
     query_vector = embed_query(question)
+    search_kwargs = {
+        "query_vector": query_vector,
+        "tenant_id": tenant_id,
+        "source_filter": source_filter,
+        "limit": RETRIEVAL_TOP_K,
+        "distance_threshold": distance_threshold,
+    }
     if (search_mode or "vector").strip().lower() == "hybrid":
-        chunks = search_chunks(
-            query_vector=query_vector,
-            tenant_id=tenant_id,
-            source_filter=source_filter,
-            limit=RETRIEVAL_TOP_K,
-            distance_threshold=distance_threshold,
-            query_text=question,
-            search_mode="hybrid",
-            alpha=alpha,
-            hybrid_score_threshold=hybrid_score_threshold,
-        )
-    else:
-        chunks = search_chunks(
-            query_vector=query_vector,
-            tenant_id=tenant_id,
-            source_filter=source_filter,
-            limit=RETRIEVAL_TOP_K,
-            distance_threshold=distance_threshold,
-        )
+        search_kwargs.update({
+            "query_text": question,
+            "search_mode": "hybrid",
+            "alpha": alpha,
+            "hybrid_score_threshold": hybrid_score_threshold,
+        })
+    chunks = search_chunks(**search_kwargs)
     if not chunks:
         return {
             "has_chunks": False,

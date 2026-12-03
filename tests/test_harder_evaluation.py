@@ -33,6 +33,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from evaluate_rag_harder import (
+    CohereBenchmarkError,
     COMPARISON_THRESHOLDS,
     _doc_name_hit,
     _keyword_hit,
@@ -45,6 +46,7 @@ from evaluate_rag_harder import (
     print_comparison_table,
     print_evaluation_summary,
     run_comparison,
+    run_hybrid_comparison,
     run_evaluation,
     verify_cohere_functional,
     DEFAULT_DATASET_PATH,
@@ -164,15 +166,76 @@ SAMPLE_EVAL_SET = [
 # 1. Dataset loading
 # ---------------------------------------------------------------------------
 
+def test_hybrid_comparison_matches_settings_and_excludes_failed_reranking(capsys):
+    def fake_evaluation(**settings):
+        if settings["use_rerank"]:
+            raise CohereBenchmarkError("Cohere unavailable")
+        return {
+            "search_mode": settings["search_mode"],
+            "alpha": settings["alpha"] if settings["search_mode"] == "hybrid" else None,
+            "threshold": settings["distance_threshold"],
+            "reranking": "OFF",
+            "hit_at_1": 50.0,
+            "hit_at_4": 75.0,
+            "mrr": 0.625,
+            "keyword_validated_hit_at_4": 25.0,
+            "rejection_rate": 100.0,
+            "complete_evidence_rate": None,
+            "avg_latency_ms": 123.0,
+            "question_results": [
+                {"id": item["id"], "passed": item["id"] != 2}
+                for item in settings["eval_set"]
+            ],
+        }
+
+    with patch("evaluate_rag_harder.evaluate_single_configuration", side_effect=fake_evaluation) as evaluate:
+        results = run_hybrid_comparison("test-tenant", SAMPLE_EVAL_SET, top_k=4, distance_threshold=0.35)
+
+    settings = [entry.kwargs for entry in evaluate.call_args_list]
+    assert len(settings) == 8
+    assert [(s["search_mode"], s["alpha"]) for s in settings[:4]] == [
+        (s["search_mode"], s["alpha"]) for s in settings[4:]
+    ]
+    assert [s["use_rerank"] for s in settings] == [False] * 4 + [True] * 4
+    assert all(
+        s["distance_threshold"] == 0.35
+        and s["tenant_id"] == "test-tenant"
+        and s["eval_set"] is SAMPLE_EVAL_SET
+        and s["top_k"] == 4
+        and s["require_live_rerank"]
+        for s in settings
+    )
+    assert len(results) == 4
+    output = capsys.readouterr().out
+    assert "KW@4" in output
+    assert "Question-Level Comparison" in output
+    assert "Q01" in output and "Q02" in output and "Q03" in output
+    assert "Q15" not in output
+
+
+def test_hybrid_benchmark_rejects_per_query_rerank_fallback():
+    chunks = MOCK_ATTN_CHUNKS[:1]
+    with patch("evaluate_rag_harder.verify_cohere_functional", return_value=True), patch(
+        "evaluate_rag_harder.prepare_rag_pipeline",
+        return_value={"has_chunks": True, "reranked": chunks, "selected_chunks": chunks},
+    ):
+        with pytest.raises(CohereBenchmarkError, match="fallback results"):
+            evaluate_single_configuration(
+                "test-tenant", SAMPLE_EVAL_SET[:1], use_rerank=True, require_live_rerank=True,
+            )
+
+
 class TestDatasetLoading:
     """Tests for load_eval_dataset."""
 
     def test_loads_harder_dataset_file(self):
-        """The default harder dataset should load with >= 25 questions."""
+        """The default dataset includes three new exact-term questions."""
         if not DEFAULT_DATASET_PATH.exists():
             pytest.skip(f"Dataset file not found: {DEFAULT_DATASET_PATH}")
         dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
-        assert len(dataset) >= 25, f"Expected >= 25 questions, got {len(dataset)}"
+        assert len(dataset) == 39
+        assert len({item["id"] for item in dataset}) == 39
+        assert all(item["type"] == "exact_term" for item in dataset[-3:])
 
     def test_dataset_has_required_fields(self):
         """Every question must have id, question, out_of_scope fields."""
@@ -194,14 +257,13 @@ class TestDatasetLoading:
             assert required_type in types_present, f"Question type '{required_type}' missing from dataset"
 
     def test_dataset_in_scope_count(self):
-        """Dataset must have more in-scope than out-of-scope questions."""
+        """The expanded dataset has 32 in-scope and 7 out-of-scope questions."""
         if not DEFAULT_DATASET_PATH.exists():
             pytest.skip("Dataset file missing")
         dataset = load_eval_dataset(DEFAULT_DATASET_PATH)
         in_scope = [q for q in dataset if not q.get("out_of_scope")]
         oos = [q for q in dataset if q.get("out_of_scope")]
-        assert len(in_scope) >= 7, f"Expected >= 7 out-of-scope questions, got {len(oos)}"
-        assert len(in_scope) > len(oos), "Expected more in-scope than out-of-scope questions"
+        assert (len(in_scope), len(oos)) == (32, 7)
 
     def test_missing_dataset_raises_file_not_found(self, tmp_path):
         """Missing dataset path raises FileNotFoundError with helpful message."""

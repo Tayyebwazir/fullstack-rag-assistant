@@ -92,7 +92,9 @@ cd fullstack-rag-assistant
 
 ## 📊 RAG Retrieval Evaluation & Benchmark
 
-The retrieval and reranking pipeline is evaluated using a curated ground-truth benchmark on *Attention is all you need.pdf* (102 ingested chunks) across all **6 production configurations** (3 Weaviate distance thresholds $\times$ Cohere Reranking OFF/ON).
+The retrieval and reranking pipeline is evaluated using a curated ground-truth benchmark on *Attention is all you need.pdf* (102 ingested chunks) across six threshold/reranking combinations. These are benchmark experiments, not six production configurations.
+
+**Production defaults** come from `app/config.py` and can be overridden by environment variables: `SEARCH_MODE=vector`, `DISTANCE_THRESHOLD=0.30`, `HYBRID_ALPHA=0.50`, `RETRIEVAL_TOP_K=20`, and `RERANK_TOP_K=4`. The production RAG pipeline enables Cohere reranking by default. The evaluation CLI defaults to vector search and Cohere OFF unless `--rerank` is supplied. The tables below state the experimental settings used for their measurements.
 
 ### 1. Actual Live Benchmark Results (6 Configurations)
 
@@ -101,6 +103,8 @@ Each query executes the actual production pipeline:
 2. **Distance Threshold Filtering**: Prunes chunks with distance $> \text{threshold}$.
 3. **Stage 2 (Cohere Rerank)**: Cross-encoder reranks the remaining candidates using `rerank-english-v3.0` to the final **top 4 chunks**.
 4. **Evaluation Metrics**: Evaluated across **10 in-scope** ground-truth questions and **5 out-of-scope** queries to test hallucination prevention:
+
+**Settings for this table:** vector search (`alpha` not applicable), distance thresholds `0.20`, `0.30`, and `0.40`, retrieval top 20, final top 4, and Cohere `rerank-english-v3.0` OFF/ON as shown. These thresholds and reranking combinations are experimental; the production defaults are listed above.
 
 | Distance Threshold | Reranking Status | Hit@1 | Hit@4 | MRR | Out-of-Scope Rejection |
 |:---:|:---:|:---:|:---:|:---:|:---:|
@@ -152,8 +156,10 @@ pytest tests/ -v
 
 To evaluate whether larger, sentence-aware chunks improve retrieval accuracy and multi-hop evidence coverage, we implemented recursive boundary splitting (paragraph $\rightarrow$ newline $\rightarrow$ sentence $\rightarrow$ word) in `app/services/chunker.py` and benchmarked **4 chunking configurations** in isolated Weaviate test storage (without modifying production tenant data).
 
-- **Dataset**: `eval_dataset_harder.json` (36 questions: 29 in-scope across `Attention is all you need.pdf`, `Machine-learning-Notes-5.webp`, and `images.png` + 7 out-of-scope)
+- **Dataset used for this run**: the 36-question version of `eval_dataset_harder.json` (29 in scope across `Attention is all you need.pdf`, `Machine-learning-Notes-5.webp`, and `images.png`, plus 7 out of scope)
 - **Retrieval Settings (held constant)**: `search_mode=hybrid`, `alpha=0.50`, `max_vector_distance=0.40`, `RETRIEVAL_TOP_K=20`, Cohere `rerank-english-v3.0` (`RERANK_TOP_K=4`), `overlap=100`
+
+**Settings for this historical table:** hybrid search, alpha `0.50`, max vector distance `0.40`, 20 retrieval candidates, final top 4, and Cohere reranking ON. These are experimental settings and differ from the production defaults above. The live benchmark remains pending.
 
 | Strategy | Chunk Size | Overlap | Total Chunks | Hit@1 | Hit@4 | MRR | OOS Rejection | Complete Evidence | Avg Latency |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
@@ -171,8 +177,85 @@ To evaluate whether larger, sentence-aware chunks improve retrieval accuracy and
 - **Why `800` (`recursive`) is the runner-up**: It matches `500` on Hit@1 (`93.1%`), Hit@4 (`100.0%`), and OOS rejection (`100.0%`) while cutting total chunks by **41.5%** (`62` vs `106`) and reducing average latency by **~32%** (`1543 ms` vs `2281 ms`), at the cost of `-0.006` MRR and `-20.0pp` multi-hop evidence (`40.0%`).
 - **Command to reproduce**:
   ```bash
-  python evaluate_rag_harder.py --compare-chunking --rerank
+  python evaluate_rag_harder.py --compare-chunking --search-mode hybrid --alpha 0.50 --threshold 0.40 --top-k 4 --rerank
   ```
+
+### 6. Vector and Hybrid Search Benchmark
+
+The expanded `eval_dataset_harder.json` contains 39 questions (32 in scope and 7 out of scope). The three new exact-term questions target the BLEU trade-off from label smoothing and two distinct details from Section 3.2.1.
+
+```bash
+python evaluate_rag_harder.py --compare-hybrid --threshold 0.40 --top-k 4 --tenant <tenant-id>
+```
+
+**Settings for this table:** all configurations used distance threshold `0.40`, 20 retrieval candidates, final top 4, and `HYBRID_SCORE_THRESHOLD=0.0`; Cohere status is shown per row. Vector rows use vector search (`alpha` not applicable); hybrid rows use the alpha shown. These are experimental settings, not production defaults. The live run on December 2, 2026 used the same Weaviate tenant and questions for each configuration.
+
+| Search | Alpha | Cohere | Hit@1 | Hit@4 | MRR | KW@4 | OOS rejection | Avg latency |
+|---|---:|:---:|---:|---:|---:|---:|---:|---:|
+| Vector | — | OFF | 90.6% | 96.9% | 0.932 | 96.9% | 100.0% | 983 ms |
+| Hybrid | 0.25 | OFF | 90.6% | 100.0% | 0.953 | 100.0% | 100.0% | 452 ms |
+| Hybrid | 0.50 | OFF | 87.5% | 100.0% | 0.938 | 100.0% | 100.0% | 467 ms |
+| Hybrid | 0.75 | OFF | 84.4% | 100.0% | 0.917 | 100.0% | 100.0% | 452 ms |
+| Vector | — | ON | — | — | — | — | — | — |
+| Hybrid | 0.25 | ON | — | — | — | — | — | — |
+| Hybrid | 0.50 | ON | — | — | — | — | — | — |
+| Hybrid | 0.75 | ON | — | — | — | — | — | — |
+
+Cohere's monthly trial quota blocked all four ON configurations at the health check, so the effect of reranking remains unmeasured. Vector OFF ran first and populated the query embedding cache. Later runs reused those embeddings, which makes the observed latency difference unsuitable for attributing a speedup to hybrid search.
+
+With Cohere off, hybrid at alpha 0.25 improved Hit@4 and KW@4 from 96.9% to 100.0% and raised MRR from 0.932 to 0.953, while matching vector search on Hit@1 and OOS rejection. All four measured configurations found all three new questions at rank one and passed their keyword checks. The overall top-four gain came from Q15, an existing question. Higher hybrid alphas reduced Hit@1.
+
+#### Hybrid distance gate and score threshold
+
+**Settings for this table:** read-only live probe on Weaviate 1.40.5 and the existing benchmark tenant, 20 candidates, Cohere OFF, keyword `P100`, and the query embedding of the unrelated chocolate chip cookie question (Q27). The alpha and distance-gate state are shown per row. Standalone BM25 found five matching chunks. Cosine distances calculated from the stored vectors for those chunks ranged from 0.4551 to 0.5164.
+
+| Alpha | `max_vector_distance` | Chunks returned | BM25 matches above distance 0.40 returned |
+|---:|:---:|---:|---:|
+| 0.25 | Unset | 20 | 5 |
+| 0.25 | 0.40 | 0 | 0 |
+| 0.00 (BM25 only) | Unset | 5 | 5 |
+| 0.00 (BM25 only) | 0.40 | 5 | 5 |
+
+At alpha 0.25, the live gate excluded keyword matches outside the distance cutoff. At alpha zero, the pure BM25 run returned the same five matches with or without the cutoff.
+
+**Settings for this table:** hybrid search at alpha `0.25`, max vector distance `0.40`, 20 retrieval candidates, final top 4, and Cohere OFF. Only `HYBRID_SCORE_THRESHOLD` varies by row. The dataset kept the 39 questions above (32 in scope and seven original out of scope) and added six near-domain out-of-scope probes for this experiment:
+
+- Which optimizer does BERT use?
+- What percentage of tokens does BERT select for masked language modeling during pretraining?
+- Which activation function does the original BERT use in its feed-forward layers?
+- How many encoder layers and attention heads does BERT-Large have?
+- How does GPT-2 tokenize its training corpus?
+- What is the training compute budget in FLOPs for GPT-3 175B?
+
+| `HYBRID_SCORE_THRESHOLD` | Hit@4 | KW@4 | Original OOS rejected | Near-domain OOS rejected | Overall OOS rejection |
+|---:|---:|---:|---:|---:|---:|
+| 0.00 | 100.0% | 100.0% | 7/7 | 0/6 | 53.8% (7/13) |
+| 0.25 | 100.0% | 100.0% | 7/7 | 0/6 | 53.8% (7/13) |
+| 0.50 | 100.0% | 100.0% | 7/7 | 0/6 | 53.8% (7/13) |
+| 0.75 | 96.9% | 96.9% | 7/7 | 0/6 | 53.8% (7/13) |
+| 0.90 | 90.6% | 90.6% | 7/7 | 1/6 | 61.5% (8/13) |
+| 1.00 | 53.1% | 53.1% | 7/7 | 5/6 | 92.3% (12/13) |
+
+Keep `HYBRID_SCORE_THRESHOLD=0.0` (disabled). None of the tested cutoffs improved rejection while preserving Hit@4 and KW@4. At 1.00, the system lost 15 of 32 keyword-validated hits and still retrieved a chunk for the BERT activation question with a score of 1.0. The six near-domain probes had top scores from 0.8644 to 1.0000. Weaviate normalizes each search component within its result set before combining scores, so a high fusion score can reflect a strong rank within a weak result set. [Weaviate hybrid score fusion](https://docs.weaviate.io/weaviate/concepts/search/hybrid-search#fusion-strategies)
+
+These measurements cover one tenant and one hybrid alpha for the score sweep. OOS rejection means retrieval returned zero chunks, and it measures retrieval behavior before answer generation.
+
+#### Live hybrid integration check
+
+`tests/test_hybrid_search.py` uses mock Weaviate responses to check query arguments, tenant routing, and application score filtering. The mock results cannot establish how Weaviate applies the distance gate, what fusion scores it returns, or whether a real out-of-scope query retrieves chunks.
+
+Run the opt-in check against an existing benchmark tenant containing the three evaluation documents listed above. Use the repository's configured Weaviate and embedding credentials and the embedding model used to index the tenant. The check uses read-only queries and keeps Cohere off. Without `WEAVIATE_LIVE_TEST_TENANT`, pytest skips the live checks.
+
+```powershell
+python -m pytest -q tests/test_hybrid_search.py
+$env:WEAVIATE_LIVE_TEST_TENANT = '<existing-benchmark-tenant-id>'
+python -m pytest -q -s tests/test_hybrid_search_live.py
+Remove-Item Env:WEAVIATE_LIVE_TEST_TENANT
+```
+
+The live tests repeat the distance probe and six score cutoffs above. They verify that the mixed search rejects distant matches and still returns a known close match, check that pure BM25 retains distant matches, and compare real scores before and after the application cutoff. They also report the original and near-domain rejection counts separately. The assertions are intended for the benchmark corpus. Changes to the tenant contents, embedding model, or Weaviate version can change the measured results.
+
+The integration run on Weaviate 1.40.5 passed both live tests and reproduced both tables above. At a score cutoff of 0.90, the BERT activation probe dropped from four chunks to one, with the remaining chunk scoring 1.0. The regular run passed all 10 mock tests and skipped the two live checks without opt-in.
 
 ---
 

@@ -358,5 +358,32 @@
     "required_keywords": ["15th September", "Certificates", "trophies"],
     "out_of_scope": false,
     "note": "Paraphrase covering images.png"
+  },
+  {
+    "id": 37,
+    "type": "exact_term",
+    "question": "What trade-off between perplexity and BLEU does the paper report for label smoothing?",
+    "expected_doc": "Attention is all you need.pdf",
+    "expected_pages": [8],
+    "required_keywords": ["hurts perplexity", "improves accuracy"],
+    "out_of_scope": false
+  },
+  {
+    "id": 38,
+    "type": "exact_term",
+    "question": "In Section 3.2.1, what happens to softmax gradients when unscaled dot products grow large?",
+    "expected_doc": "Attention is all you need.pdf",
+    "expected_pages": [4],
+    "required_keywords": ["extremely small gradients"],
+    "out_of_scope": false
+  },
+  {
+    "id": 39,
+    "type": "exact_term",
+    "question": "How does additive attention compute the compatibility function in Section 3.2.1?",
+    "expected_doc": "Attention is all you need.pdf",
+    "expected_pages": [4],
+    "required_keywords": ["single hidden layer"],
+    "out_of_scope": false
   }
 ]
