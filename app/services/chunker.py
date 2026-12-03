@@ -1,29 +1,31 @@
 import re
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_SEPARATORS = (
+    re.compile(r"(?:\r?\n){2,}"),
+    re.compile(r"\r?\n"),
+    re.compile(r"(?<=[.!?])\s+"),
+    re.compile(r"\s+"),
+)
 
 
 def _split_text_recursive(text: str, chunk_size: int) -> list[str]:
     """Splits text recursively along paragraph, newline, sentence, and word boundaries."""
-    text = text.strip()
     if not text:
         return []
     if len(text) <= chunk_size:
         return [text]
 
     # Try separators from coarsest to finest: paragraph -> newline -> sentence -> space
-    separators: list[str | re.Pattern[str]] = ["\n\n", "\n", _SENTENCE_SPLIT_RE, " "]
-    for sep in separators:
-        parts = sep.split(text) if isinstance(sep, re.Pattern) else text.split(sep)
-        parts = [p.strip() for p in parts if p and p.strip()]
-        if len(parts) <= 1:
+    for separator in _SEPARATORS:
+        # Keep each separator with the text that follows it.
+        boundaries = [0, *(match.start() for match in separator.finditer(text) if match.start()), len(text)]
+        if len(boundaries) == 2:
             continue
-
-        joiner = " " if isinstance(sep, re.Pattern) or sep == " " else sep
         merged: list[str] = []
         current = ""
 
-        for part in parts:
+        for start, end in zip(boundaries, boundaries[1:]):
+            part = text[start:end]
             if len(part) > chunk_size:
                 if current:
                     merged.append(current)
@@ -31,9 +33,8 @@ def _split_text_recursive(text: str, chunk_size: int) -> list[str]:
                 merged.extend(_split_text_recursive(part, chunk_size))
                 continue
 
-            candidate = f"{current}{joiner}{part}" if current else part
-            if len(candidate) <= chunk_size:
-                current = candidate
+            if len(current) + len(part) <= chunk_size:
+                current += part
             else:
                 if current:
                     merged.append(current)
@@ -42,32 +43,29 @@ def _split_text_recursive(text: str, chunk_size: int) -> list[str]:
         if current:
             merged.append(current)
         if merged:
-            return merged
+            compacted = [merged[0]]
+            for segment in merged[1:]:
+                if len(compacted[-1]) + len(segment) <= chunk_size:
+                    compacted[-1] += segment
+                else:
+                    compacted.append(segment)
+            return compacted
 
-    # Hard fallback if a single unbroken token exceeds chunk_size
-    return [text[i : i + chunk_size].strip() for i in range(0, len(text), chunk_size) if text[i : i + chunk_size].strip()]
+    # Hard fallback when there is no usable separator.
+    return [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
 
 
 def _apply_overlap(segments: list[str], chunk_size: int, overlap: int) -> list[str]:
-    """Prepends up to `overlap` trailing characters (snapped to word boundary) from the previous segment."""
+    """Reuse exactly `overlap` characters and budget the rest for new text."""
     if overlap <= 0 or len(segments) <= 1:
         return segments
 
-    result = [segments[0]]
-    for seg in segments[1:]:
-        prev = result[-1]
-        tail = prev[-overlap:]
-        # Snap to word boundary if possible so we don't start mid-word
-        space_idx = tail.find(" ")
-        if 0 < space_idx < len(tail) - 1:
-            tail = tail[space_idx + 1 :].strip()
-        else:
-            tail = tail.strip()
-
-        if tail and len(tail) + 1 + len(seg) <= chunk_size:
-            result.append(f"{tail} {seg}")
-        else:
-            result.append(seg)
+    text = "".join(segments)
+    # A short first paragraph may need more text before it can supply a full overlap.
+    first_end = max(len(segments[0]), overlap + 1)
+    result = [text[:first_end]]
+    for fresh in _split_text_recursive(text[first_end:], chunk_size - overlap):
+        result.append(result[-1][-overlap:] + fresh)
     return result
 
 
@@ -108,7 +106,7 @@ def chunk_pages(
     for page_data in pages:
         text = page_data["text"]
         page_number = page_data["page"]
-        segments = _split_text_recursive(text, chunk_size=chunk_size)
+        segments = _split_text_recursive(text.strip(), chunk_size=chunk_size)
         overlapped = _apply_overlap(segments, chunk_size=chunk_size, overlap=overlap)
         for content in overlapped:
             if content:

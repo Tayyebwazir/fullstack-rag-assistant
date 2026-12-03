@@ -42,6 +42,7 @@ def prepare_rag_pipeline(
     search_mode: str = SEARCH_MODE,
     alpha: float = HYBRID_ALPHA,
     hybrid_score_threshold: float = HYBRID_SCORE_THRESHOLD,
+    doc_ids: list[str] | None = None,
 ) -> dict:
     """Shared RAG pipeline executing embedding, retrieval (20 chunks), distance filtering,
     optional Cohere reranking (top 4 chunks), context building, and prompt formatting.
@@ -53,6 +54,7 @@ def prepare_rag_pipeline(
             query_vector=query_vector,
             tenant_id=tenant_id,
             source_filter=source_filter,
+            **({"doc_ids": doc_ids} if doc_ids is not None else {}),
             limit=RETRIEVAL_TOP_K,
             distance_threshold=distance_threshold,
             query_text=question,
@@ -65,6 +67,7 @@ def prepare_rag_pipeline(
             query_vector=query_vector,
             tenant_id=tenant_id,
             source_filter=source_filter,
+            **({"doc_ids": doc_ids} if doc_ids is not None else {}),
             limit=RETRIEVAL_TOP_K,
             distance_threshold=distance_threshold,
         )

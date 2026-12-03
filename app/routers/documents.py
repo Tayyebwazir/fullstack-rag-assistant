@@ -16,6 +16,7 @@ from app.config import (
     BASE_DIR,
     CHUNK_OVERLAP,
     CHUNK_SIZE,
+    CHUNK_STRATEGY,
     INGEST_RATE_LIMIT,
     INGEST_RATE_WINDOW_SECONDS,
     MAX_CHUNKS_PER_DOC,
@@ -305,7 +306,9 @@ def ingest_document(
                 detail=f"Document exceeds maximum limit of {MAX_PDF_PAGES} pages (uploaded: {len(pages)} pages).",
             )
 
-        chunks = chunk_pages(pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+        chunks = chunk_pages(
+            pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP, strategy=CHUNK_STRATEGY,
+        )
         if not chunks:
             raise HTTPException(status_code=400, detail="No readable text found to chunk in the document.")
 
@@ -399,7 +402,9 @@ async def update_document(
 
     try:
         pages = load_document(staged_path)
-        chunks = chunk_pages(pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
+        chunks = chunk_pages(
+            pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP, strategy=CHUNK_STRATEGY,
+        )
         chunk_contents = [c["content"] for c in chunks]
         vectors = embed_documents(chunk_contents)
 

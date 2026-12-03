@@ -341,6 +341,33 @@ def get_tenant_documents(tenant_id: str) -> list[dict]:
     return tenant_docs
 
 
+def get_user_tenant_ids() -> set[str]:
+    """Returns tenant IDs assigned to users in local storage and configured Firestore."""
+    tenant_ids = {
+        user_info.get("tenant_id", "").strip()
+        for user_info in _load_local_users().values()
+        if isinstance(user_info, dict)
+        and isinstance(user_info.get("tenant_id"), str)
+        and user_info.get("tenant_id", "").strip()
+    }
+
+    if not FIREBASE_PROJECT_ID:
+        return tenant_ids
+
+    db = _get_firestore_client()
+    if db is None:
+        raise RuntimeError("Could not verify user tenant ownership because Firestore is unavailable.")
+    try:
+        for user_doc in db.collection("users").stream():
+            tenant_id = (user_doc.to_dict() or {}).get("tenant_id")
+            if isinstance(tenant_id, str) and tenant_id.strip():
+                tenant_ids.add(tenant_id.strip())
+    except Exception as exc:
+        raise RuntimeError("Could not verify user tenant ownership from Firestore.") from exc
+
+    return tenant_ids
+
+
 def get_document_by_id(doc_id: str) -> dict | None:
     """Retrieves a document record by its UUID."""
     docs = _load_local_documents()

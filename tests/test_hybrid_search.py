@@ -169,6 +169,54 @@ class TestVectorStoreHybridSearch:
         assert len(results) == 1
         assert results[0]["content"] == "Close chunk"
 
+    @pytest.mark.parametrize("search_mode", ["vector", "hybrid"])
+    def test_doc_id_filter_limits_results_to_experiment_objects(self, search_mode):
+        objs = [
+            _make_weaviate_obj("Experiment chunk", distance=0.20),
+            _make_weaviate_obj("Existing user chunk", distance=0.20),
+        ]
+        objs[0].properties["doc_id"] = "chunk-exp-current-run-0"
+        objs[1].properties["doc_id"] = "user-document-id"
+        client, tenant_col = _mock_weaviate_client(objs)
+
+        with patch("app.services.vector_store.get_weaviate_client", return_value=client), \
+             patch("app.services.vector_store.ensure_tenant", return_value="evaluation-tenant"), \
+             patch("app.services.vector_store.Filter") as filter_factory:
+            filter_factory.by_property.side_effect = lambda name: SimpleNamespace(
+                equal=lambda value: (name, value)
+            )
+            results = search_chunks(
+                query_vector=[0.1] * 3072,
+                tenant_id="evaluation-tenant",
+                limit=20,
+                distance_threshold=0.40,
+                query_text="evaluation question" if search_mode == "hybrid" else None,
+                search_mode=search_mode,
+                doc_ids=["chunk-exp-current-run-0", "chunk-exp-current-run-1"],
+            )
+
+        query_call = tenant_col.query.hybrid if search_mode == "hybrid" else tenant_col.query.near_vector
+        query_filters = query_call.call_args.kwargs["filters"]
+        assert query_filters is not None
+        assert filter_factory.any_of.call_args.args[0] == [
+            ("doc_id", "chunk-exp-current-run-0"),
+            ("doc_id", "chunk-exp-current-run-1"),
+        ]
+        assert [chunk["doc_id"] for chunk in results] == ["chunk-exp-current-run-0"]
+
+    def test_empty_doc_id_allowlist_returns_no_results_without_query(self):
+        client, tenant_col = _mock_weaviate_client([_make_weaviate_obj("Should not be returned")])
+
+        with patch("app.services.vector_store.get_weaviate_client", return_value=client):
+            results = search_chunks(
+                query_vector=[0.1] * 3072,
+                tenant_id="evaluation-tenant",
+                doc_ids=[],
+            )
+
+        assert results == []
+        tenant_col.query.near_vector.assert_not_called()
+
     def test_invalid_search_mode_raises_value_error(self):
         with pytest.raises(ValueError, match="Unsupported search_mode"):
             search_chunks(
@@ -214,6 +262,7 @@ class TestPipelineAndEvalHybridIntegration:
                 distance_threshold=0.40,
                 search_mode="hybrid",
                 alpha=0.50,
+                doc_ids=["chunk-exp-current-run-0"],
             )
 
         mock_search.assert_called_once()
@@ -223,6 +272,7 @@ class TestPipelineAndEvalHybridIntegration:
         assert sk["search_mode"] == "hybrid"
         assert sk["alpha"] == 0.50
         assert sk["query_text"] == "What is Scaled Dot-Product Attention?"
+        assert sk["doc_ids"] == ["chunk-exp-current-run-0"]
         mock_rerank.assert_called_once()
         assert mock_rerank.call_args.kwargs["top_k"] == RERANK_TOP_K == 4
         assert len(res["selected_chunks"]) == 4
@@ -257,6 +307,7 @@ class TestPipelineAndEvalHybridIntegration:
                 print_summary=False,
                 search_mode="hybrid",
                 alpha=0.25,
+                doc_ids=["chunk-exp-current-run-0"],
             )
 
         assert metrics["search_mode"] == "hybrid"
@@ -264,3 +315,4 @@ class TestPipelineAndEvalHybridIntegration:
         assert metrics["hit_at_1"] == 100.0
         assert mock_pipe.call_args.kwargs["search_mode"] == "hybrid"
         assert mock_pipe.call_args.kwargs["alpha"] == 0.25
+        assert mock_pipe.call_args.kwargs["doc_ids"] == ["chunk-exp-current-run-0"]

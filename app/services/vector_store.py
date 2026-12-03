@@ -146,6 +146,7 @@ def ingest_chunks(
     vectors: list[list[float]],
     tenant_id: str,
     doc_id: str = "",
+    replace_existing_source: bool = True,
 ) -> int:
     """Inserts chunk vectors strictly into the dynamically authorized tenant's shard."""
     if len(chunks) != len(vectors):
@@ -162,7 +163,8 @@ def ingest_chunks(
             tenant_collection.data.delete_many(where=Filter.by_property("doc_id").equal(doc_id))
         except Exception:
             pass
-    tenant_collection.data.delete_many(where=Filter.by_property("source").equal(source))
+    if replace_existing_source:
+        tenant_collection.data.delete_many(where=Filter.by_property("source").equal(source))
 
     for index, (chunk, vector) in enumerate(zip(chunks, vectors)):
         object_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{active_tenant}:{doc_id or source}:{index}")
@@ -217,9 +219,8 @@ def get_tenant_documents_summary(tenant_id: str) -> list[dict]:
     target_tenant = ensure_tenant(collection, tenant_id)
     tenant_collection = collection.with_tenant(target_tenant)
 
-    objects = tenant_collection.query.fetch_objects(limit=1000).objects
     counts = {}
-    for obj in objects:
+    for obj in tenant_collection.iterator(return_properties=["source"]):
         src = obj.properties.get("source", "unknown")
         counts[src] = counts.get(src, 0) + 1
 
@@ -239,17 +240,32 @@ def search_chunks(
     search_mode: str = SEARCH_MODE,
     alpha: float = HYBRID_ALPHA,
     hybrid_score_threshold: float = HYBRID_SCORE_THRESHOLD,
+    doc_ids: list[str] | None = None,
 ) -> list[dict]:
     """Searches tenant chunks using either vector-only (near_vector) or native Weaviate hybrid (BM25 + vector)."""
     mode = (search_mode or "vector").strip().lower()
     if mode not in ("vector", "hybrid"):
         raise ValueError(f"Unsupported search_mode '{search_mode}'. Expected 'vector' or 'hybrid'.")
 
+    if doc_ids is not None and not doc_ids:
+        return []
+
     use_hybrid = mode == "hybrid" and bool(query_text and query_text.strip())
 
-    filters = None
+    filter_clauses = []
     if source_filter and source_filter != "all":
-        filters = Filter.by_property("source").equal(source_filter)
+        filter_clauses.append(Filter.by_property("source").equal(source_filter))
+    if doc_ids is not None:
+        filter_clauses.append(Filter.any_of([
+            Filter.by_property("doc_id").equal(doc_id) for doc_id in doc_ids
+        ]))
+    if len(filter_clauses) == 1:
+        filters = filter_clauses[0]
+    elif filter_clauses:
+        filters = Filter.all_of(filter_clauses)
+    else:
+        filters = None
+    allowed_doc_ids = set(doc_ids) if doc_ids is not None else None
 
     response = None
     last_exc = None
@@ -293,6 +309,8 @@ def search_chunks(
 
     filtered_chunks = []
     for obj in response.objects:
+        if allowed_doc_ids is not None and obj.properties.get("doc_id", "") not in allowed_doc_ids:
+            continue
         dist = getattr(obj.metadata, "distance", None)
         score = getattr(obj.metadata, "score", None)
         explain_score = getattr(obj.metadata, "explain_score", None)

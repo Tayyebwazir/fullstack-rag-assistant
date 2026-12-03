@@ -23,6 +23,7 @@ import argparse
 import json
 import sys
 import time
+import uuid
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -43,7 +44,9 @@ from app.config import (
     TOP_K,
 )
 from app.services.chunker import chunk_pages
+from app.services.document_loader import load_document
 from app.services.embeddings import embed_documents
+from app.services.firebase_db import get_tenant_documents, get_user_tenant_ids
 from app.services.pdf_loader import load_pdf
 from app.services.rag_service import prepare_rag_pipeline
 from app.services.reranker import rerank_chunks
@@ -350,6 +353,7 @@ def evaluate_single_configuration(
     search_mode: str = "vector",
     alpha: float = HYBRID_ALPHA,
     hybrid_score_threshold: float = HYBRID_SCORE_THRESHOLD,
+    doc_ids: list[str] | None = None,
 ) -> dict:
     """
     Evaluates one configuration (threshold + reranking) across the provided eval_set.
@@ -397,6 +401,8 @@ def evaluate_single_configuration(
             pipeline_kwargs["search_mode"] = "hybrid"
             pipeline_kwargs["alpha"] = alpha
             pipeline_kwargs["hybrid_score_threshold"] = hybrid_score_threshold
+        if doc_ids is not None:
+            pipeline_kwargs["doc_ids"] = doc_ids
         pipeline_result = prepare_rag_pipeline(**pipeline_kwargs)
         elapsed_ms = (time.perf_counter() - t0) * 1000
         latencies_ms.append(elapsed_ms)
@@ -779,45 +785,35 @@ def run_hybrid_comparison(
     return results
 
 
-def _load_source_documents_for_chunking(source_tenant_id: str) -> dict[str, list[dict]]:
-    """Loads raw pages for every document in source_tenant_id (read-only) for isolated chunking experiments."""
-    docs: dict[str, list[dict]] = {}
-    if PDF_PATH.exists():
-        docs[PDF_PATH.name] = load_pdf(PDF_PATH)
+def _load_source_documents_for_chunking(
+    source_tenant_id: str, eval_set: list[dict],
+) -> dict[str, list[dict]]:
+    """Read each original upload required by the dataset once."""
+    required_names = dict.fromkeys(
+        item["expected_doc"] for item in eval_set
+        if not item.get("out_of_scope") and item.get("expected_doc")
+    )
+    if not required_names:
+        raise ValueError("Chunking evaluation requires named source documents in the dataset.")
 
-    client = get_weaviate_client()
-    if client.collections.exists(COLLECTION_NAME):
-        tcol = client.collections.get(COLLECTION_NAME).with_tenant(source_tenant_id)
-        objs = tcol.query.fetch_objects(limit=1000).objects
-        by_source: dict[str, dict[int, list[tuple[int, str]]]] = {}
-        for o in objs:
-            src = o.properties.get("source")
-            if not src or src in docs:
-                continue
-            page = int(o.properties.get("page", 1))
-            cidx = int(o.properties.get("chunk_index", 0))
-            content = o.properties.get("content", "")
-            by_source.setdefault(src, {}).setdefault(page, []).append((cidx, content))
+    records_by_name = {name: [] for name in required_names}
+    for record in get_tenant_documents(source_tenant_id):
+        name = record.get("filename")
+        if name in records_by_name:
+            records_by_name[name].append(record)
 
-        for src, page_map in by_source.items():
-            pages = []
-            for page_num in sorted(page_map):
-                ordered = [txt for _, txt in sorted(page_map[page_num])]
-                merged = ordered[0] if ordered else ""
-                for nxt in ordered[1:]:
-                    # Remove up to 120 chars of overlap if present
-                    overlap_found = False
-                    for k in range(min(120, len(merged), len(nxt)), 15, -1):
-                        if merged.endswith(nxt[:k]):
-                            merged += nxt[k:]
-                            overlap_found = True
-                            break
-                    if not overlap_found:
-                        merged += " " + nxt
-                pages.append({"page": page_num, "text": merged})
-            docs[src] = pages
+    paths = {}
+    for name, records in records_by_name.items():
+        if not records:
+            raise FileNotFoundError(f"No upload record for '{name}' in tenant '{source_tenant_id}'.")
+        if len(records) > 1:
+            raise ValueError(f"Multiple uploads named '{name}' in tenant '{source_tenant_id}'.")
+        original_path = records[0].get("file_path")
+        if not original_path or not Path(original_path).is_file():
+            raise FileNotFoundError(f"Original upload for '{name}' is unavailable on this machine.")
+        paths[name] = Path(original_path)
 
-    return docs
+    return {name: load_document(path) for name, path in paths.items()}
 
 
 def run_chunking_comparison(
@@ -830,10 +826,10 @@ def run_chunking_comparison(
     use_rerank: bool = True,
     test_tenant_id: str | None = None,
 ) -> list[dict]:
-    """Evaluates baseline (500 fixed) vs recursive (800, 1000, 1200) in isolated Weaviate test tenants."""
-    from app.services.vector_store import delete_tenant_document
+    """Compares chunking in new dedicated tenants or an explicitly authorized empty evaluation tenant."""
+    from app.services.vector_store import delete_tenant_document_by_id
 
-    docs = _load_source_documents_for_chunking(source_tenant_id)
+    docs = _load_source_documents_for_chunking(source_tenant_id, eval_set)
     print(f"\n{'=' * 115}", flush=True)
     print(" CHUNKING EXPERIMENTS — ISOLATED WEAVIATE BENCHMARK", flush=True)
     print(f" Source Docs: {list(docs.keys())} | Dataset: {len(eval_set)} Qs", flush=True)
@@ -842,52 +838,79 @@ def run_chunking_comparison(
 
     results = []
 
-    # Resolve isolated test tenant: explicit, or empty existing tenant on sandbox limit
-    reusable_empty_tenant = test_tenant_id
-    if not reusable_empty_tenant:
-        for t in get_weaviate_tenants():
-            if t != source_tenant_id and len(get_tenant_documents_summary(t)) == 0:
-                reusable_empty_tenant = t
-                break
+    if test_tenant_id and test_tenant_id == source_tenant_id:
+        raise ValueError("The evaluation tenant must be different from the source tenant.")
 
-    sandbox_limit_hit = False
-    for strategy, chunk_size, overlap in CHUNKING_CONFIGS:
-        client = get_weaviate_client()
-        collection = client.collections.get(COLLECTION_NAME) if client.collections.exists(COLLECTION_NAME) else None
+    if test_tenant_id:
+        if test_tenant_id in get_user_tenant_ids():
+            raise ValueError(f"Evaluation tenant '{test_tenant_id}' belongs to a real user and cannot be reused.")
+        if get_tenant_documents(test_tenant_id):
+            raise ValueError(
+                f"Evaluation tenant '{test_tenant_id}' has uploaded document records and cannot be reused."
+            )
 
-        created_temp = False
-        if test_tenant_id:
-            test_tenant = test_tenant_id
-        elif sandbox_limit_hit and reusable_empty_tenant:
-            test_tenant = reusable_empty_tenant
-        else:
-            test_tenant = f"eval-chunk-{strategy}-{chunk_size}"
-            if collection is not None:
-                try:
-                    from weaviate.classes.tenants import Tenant
-                    if test_tenant not in get_weaviate_tenants():
-                        collection.tenants.create([Tenant(name=test_tenant)])
-                        created_temp = True
-                except Exception as exc:
-                    if "USAGE_LIMIT_EXCEEDED" in str(exc) and reusable_empty_tenant:
-                        sandbox_limit_hit = True
-                        test_tenant = reusable_empty_tenant
-                        print(f"  [!] Sandbox 3-tenant limit reached; reusing empty isolated tenant '{test_tenant}'", flush=True)
-                    else:
-                        raise
+    client = get_weaviate_client()
+    if not client.collections.exists(COLLECTION_NAME):
+        raise RuntimeError("No safe evaluation tenant is available: the Weaviate collection does not exist.")
+    collection = client.collections.get(COLLECTION_NAME)
+    experiment_id = uuid.uuid4().hex
+    tenant_plan: list[tuple[str, bool]] = []
+
+    if test_tenant_id:
+        existing_tenants = set(get_weaviate_tenants())
+        if test_tenant_id not in existing_tenants:
+            raise ValueError(
+                f"Evaluation tenant '{test_tenant_id}' does not exist. "
+                "Supply an existing, explicitly authorized evaluation tenant with --test-tenant."
+            )
+        if get_tenant_documents_summary(test_tenant_id):
+            raise ValueError(
+                f"Evaluation tenant '{test_tenant_id}' must be empty before the experiment can use it."
+            )
+        tenant_plan = [(test_tenant_id, False)] * len(CHUNKING_CONFIGS)
+    else:
+        from weaviate.classes.tenants import Tenant
+
+        existing_tenants = set(get_weaviate_tenants())
+        for strategy, chunk_size, _ in CHUNKING_CONFIGS:
+            test_tenant = f"eval-chunk-{experiment_id}-{strategy}-{chunk_size}"
+            if test_tenant in existing_tenants:
+                raise RuntimeError(f"Generated evaluation tenant '{test_tenant}' already exists; refusing to reuse it.")
+            tenant_plan.append((test_tenant, True))
+
+    for config_index, ((strategy, chunk_size, overlap), (test_tenant, created_temp)) in enumerate(
+        zip(CHUNKING_CONFIGS, tenant_plan, strict=True)
+    ):
+        if created_temp:
+            from weaviate.classes.tenants import Tenant
+
+            try:
+                collection.tenants.create([Tenant(name=test_tenant)])
+            except Exception as exc:
+                if "USAGE_LIMIT_EXCEEDED" in str(exc):
+                    raise RuntimeError(
+                        "No safe evaluation tenant is available because Weaviate tenant capacity is full. "
+                        "Free tenant capacity or supply an existing empty evaluation tenant with --test-tenant."
+                    ) from exc
+                raise RuntimeError(f"Could not create a dedicated evaluation tenant: {exc}") from exc
 
         print(f"\n--- Chunking Config: strategy={strategy} | size={chunk_size} | overlap={overlap} | tenant={test_tenant} ---", flush=True)
 
         total_chunks = 0
+        created_doc_ids = []
         try:
-            for doc_name, pages in docs.items():
+            for doc_index, (doc_name, pages) in enumerate(docs.items()):
                 chunks = chunk_pages(pages, chunk_size=chunk_size, overlap=overlap, strategy=strategy)
                 vectors = embed_documents([c["content"] for c in chunks])
+                experiment_doc_id = f"chunk-exp-{experiment_id}-{config_index}-{doc_index}"
+                created_doc_ids.append(experiment_doc_id)
                 ingested = ingest_chunks(
                     chunks=chunks,
                     source=doc_name,
                     vectors=vectors,
                     tenant_id=test_tenant,
+                    doc_id=experiment_doc_id,
+                    replace_existing_source=False,
                 )
                 total_chunks += ingested
                 print(f"  [+] Ingested {ingested} chunks for '{doc_name}' into '{test_tenant}'", flush=True)
@@ -902,6 +925,7 @@ def run_chunking_comparison(
                 print_summary=False,
                 search_mode=search_mode,
                 alpha=alpha,
+                doc_ids=created_doc_ids,
             )
             res["chunk_strategy"] = strategy
             res["chunk_size"] = chunk_size
@@ -909,19 +933,19 @@ def run_chunking_comparison(
             res["chunk_count"] = total_chunks
             results.append(res)
         finally:
-            if created_temp and collection is not None:
+            for experiment_doc_id in created_doc_ids:
+                try:
+                    delete_tenant_document_by_id(experiment_doc_id, test_tenant)
+                except Exception as exc:
+                    print(f"  [!] Cleanup note for experiment object '{experiment_doc_id}': {exc}", flush=True)
+            if created_temp:
                 try:
                     collection.tenants.remove([test_tenant])
                     print(f"  [x] Cleaned up isolated test tenant '{test_tenant}'", flush=True)
                 except Exception as exc:
                     print(f"  [!] Cleanup note for '{test_tenant}': {exc}", flush=True)
             else:
-                for doc_name in docs:
-                    try:
-                        delete_tenant_document(doc_name, test_tenant)
-                    except Exception:
-                        pass
-                print(f"  [x] Cleaned up test chunks in '{test_tenant}'", flush=True)
+                print(f"  [x] Cleaned up this experiment's chunks in '{test_tenant}'", flush=True)
 
     print("\n" + "=" * 118)
     print(" CHUNKING EXPERIMENTS — COMPARISON TABLE")
@@ -949,6 +973,12 @@ def main():
         description="Harder RAG Evaluation — doc+page+keyword hit detection, 6-config, hybrid & chunking comparison"
     )
     parser.add_argument("--tenant", type=str, default=None, help="Weaviate tenant ID")
+    parser.add_argument(
+        "--test-tenant",
+        type=str,
+        default=None,
+        help="Explicitly authorized existing empty evaluation tenant for chunking comparisons",
+    )
     parser.add_argument(
         "--top-k", type=int, default=RERANK_TOP_K,
         help=f"Final top-k chunks (default: RERANK_TOP_K={RERANK_TOP_K})"
@@ -984,6 +1014,8 @@ def main():
         help=f"Path to evaluation dataset JSON (default: {DEFAULT_DATASET_PATH})"
     )
     args = parser.parse_args()
+    if args.compare_chunking and args.ingest:
+        parser.error("--compare-chunking uses the source tenant read-only and cannot be combined with --ingest.")
 
     dataset_path = Path(args.dataset)
     eval_set = load_eval_dataset(dataset_path)
@@ -996,7 +1028,7 @@ def main():
         chunks = chunk_pages(pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
         vectors = embed_documents([c["content"] for c in chunks])
         ingest_chunks(chunks=chunks, source=PDF_PATH.name, vectors=vectors, tenant_id=tenant)
-    else:
+    elif not args.compare_chunking:
         ensure_document_ingested(tenant_id=tenant, pdf_file=PDF_PATH)
 
     try:
@@ -1009,6 +1041,7 @@ def main():
                 search_mode=args.search_mode if args.search_mode != SEARCH_MODE else "hybrid",
                 alpha=args.alpha,
                 use_rerank=args.rerank,
+                test_tenant_id=args.test_tenant,
             )
         elif args.compare_hybrid:
             run_hybrid_comparison(
