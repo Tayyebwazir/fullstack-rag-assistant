@@ -10,8 +10,8 @@ Tests:
 7. Duplicate detection skips redundant processing.
 """
 
-import json
 import os
+from unittest.mock import patch
 from starlette.testclient import TestClient
 
 from app.main import app
@@ -122,33 +122,31 @@ def test_3_cors_restriction():
 
 def test_4_rate_limiting_on_ingest():
     """Rate limit enforces maximum 5 requests per hour, returning 429."""
-    from app.routers.documents import check_ingest_rate_limit, RATE_LIMIT_STORE
+    from app.services.rate_limiter import check_ingest_rate_limit
     from fastapi import HTTPException
 
     test_uid = "rate_limit_test_user_123"
 
-    # Clean rate limits for test user
-    if RATE_LIMIT_STORE.exists():
+    class RedisScriptStub:
+        calls = 0
+
+        def eval(self, script, key_count, *args):
+            self.calls += 1
+            return [1] if self.calls <= 5 else [0, 1, 3600]
+
+    redis_stub = RedisScriptStub()
+    with patch("app.services.rate_limiter.get_rate_limit_redis_client", return_value=redis_stub):
+        # 5 calls must succeed
+        for _ in range(5):
+            check_ingest_rate_limit(test_uid)
+
+        # 6th call must raise 429
+        raised_429 = False
         try:
-            with open(RATE_LIMIT_STORE, "r") as f:
-                data = json.load(f)
-            data.pop(test_uid, None)
-            with open(RATE_LIMIT_STORE, "w") as f:
-                json.dump(data, f)
-        except Exception:
-            pass
-
-    # 5 calls must succeed
-    for i in range(5):
-        check_ingest_rate_limit(test_uid)
-
-    # 6th call must raise 429
-    raised_429 = False
-    try:
-        check_ingest_rate_limit(test_uid)
-    except HTTPException as exc:
-        if exc.status_code == 429 and "Rate limit exceeded" in exc.detail:
-            raised_429 = True
+            check_ingest_rate_limit(test_uid)
+        except HTTPException as exc:
+            if exc.status_code == 429 and "Rate limit exceeded" in exc.detail:
+                raised_429 = True
 
     assert raised_429, "Expected HTTPException with status 429 and rate limit detail"
     print("[PASS] HTTP 429 returned after 5 ingestion requests per hour")

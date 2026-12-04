@@ -176,11 +176,57 @@ To evaluate whether larger, sentence-aware chunks improve retrieval accuracy and
 
 ---
 
+## Rate Limiting and Daily Quota Storage
+
+Rate limits and daily question quotas are stored in Redis so every Uvicorn worker and backend instance shares the same counters. A Redis Lua script prunes expired timestamps, checks every bucket, and only then charges all buckets atomically. The existing per-UID limits and rolling windows are unchanged: document ingestion 5/hour, uploads 10/hour, questions 20/minute, and questions 100/rolling 24 hours. `/ask` and `/ask-stream` share the question and daily quota buckets. Redis keys contain a SHA-256 digest of the verified UID and expire after the applicable bucket window.
+
+The question quota is a **rolling 24-hour window**, not a calendar-day reset. Both question routes charge the minute-rate and 24-hour buckets before Gemini or Weaviate work. A successful response retains both charges. If answer generation or retrieval fails on the server, a Redis Lua `ZREM` removes only that request's unique 24-hour quota member; the minute-rate charge remains. The same refund policy applies to SSE streams that end with a server error. Removing the unique member is atomic and returns zero on duplicate or late refunds, so concurrent retries cannot increase quota. `Retry-After` is computed from the oldest surviving timestamp in the exhausted rolling bucket. If Redis fails during a non-stream refund, the route returns HTTP 503; an already-started SSE stream can only emit an error event. In either case the quota charge may remain until it expires.
+
+Configure the service with these environment variables (also listed in `.env.example`):
+
+```env
+RATE_LIMIT_REDIS_URL=redis://localhost:6379/0
+RATE_LIMIT_REDIS_CONNECT_TIMEOUT=1.0
+RATE_LIMIT_REDIS_SOCKET_TIMEOUT=1.0
+RATE_LIMIT_REDIS_KEY_PREFIX=fullstack-rag:rate-limit
+```
+
+For deployments that set a Redis `maxmemory` limit, configure `maxmemory-policy noeviction` for this Redis instance. Eviction policies can remove live quota keys before their TTL expires and allow users to regain quota early. With `noeviction`, Redis refuses writes when memory is exhausted; the limiter treats that Redis write error as unavailable and returns HTTP 503, rather than bypassing limits. Keep capacity headroom and monitor Redis memory. The Redis instance used for the verification below reported `maxmemory=0` (unbounded) and `maxmemory-policy=noeviction`; no server configuration was changed for the test. A targeted regression test simulates Redis's OOM `ResponseError` and verifies the fail-closed 503 mapping; memory exhaustion was not induced on the shared test server.
+
+Install and start a Redis server using the operating system or managed Redis service you use, then set `RATE_LIMIT_REDIS_URL` to its endpoint. For a local Redis installation, start `redis-server` and confirm it responds with `redis-cli ping`. For production, use `rediss://` with a trusted TLS certificate and Redis ACL credentials, supplied through the deployment's secret environment configuration. Do not commit credentials. The client verifies TLS certificates and hostnames and uses bounded connect/read timeouts. There is no JSON or in-memory fallback: if Redis cannot be reached, protected endpoints fail closed with HTTP 503. Rate limit violations remain HTTP 429 and include `Retry-After`. The async upload endpoint runs the synchronous Redis call in a worker thread.
+
+Run the offline rate-limit and endpoint regression tests:
+
+```powershell
+python -m pytest -q tests/test_rate_limiting_quota.py tests/test_security.py
+```
+
+The real multiprocess test requires a shared Redis instance and uses only a unique, temporary key namespace. Point it at a dedicated test database; it does not flush the database or delete keys outside its own namespace:
+
+```powershell
+$env:RATE_LIMIT_REDIS_TEST_URL = "redis://localhost:6379/15"
+python -m pytest -q -s tests/test_rate_limiter_multiprocess.py
+Remove-Item Env:RATE_LIMIT_REDIS_TEST_URL
+```
+
+The integration test starts six independent worker processes, races them against a shared 23-request window, checks accepted/rejected counts and both bucket counters, verifies TTLs, then creates a one-second probe key and confirms Redis deletes it after expiry. It skips when `RATE_LIMIT_REDIS_TEST_URL` is unset; a configured but unavailable Redis endpoint fails the test. Offline tests use an in-memory Redis test double to exercise endpoint and policy regressions; only the opt-in multiprocess test validates the Lua script and actual key expiry against Redis.
+
+### Verification evidence (December 4, 2026)
+
+The real integration test ran against Docker Desktop's `redis:7` container `rag-redis-test`, published on `127.0.0.1:6380`, using Redis database 15. `redis-cli ping` returned `PONG`. The multiprocess test passed (`1 passed in 9.09s`): six separate worker processes made 72 total attempts against a 23-request rolling bucket; exactly 23 were accepted and 49 were rejected with HTTP 429. Both the rate bucket and the higher-capacity daily bucket contained exactly 23 entries afterward, demonstrating rejected attempts did not charge the other bucket. Both bucket TTLs were positive and within their configured windows, and the one-second idle probe key was confirmed absent after expiry. The test's unique key namespace was cleaned after the run. The targeted rate-limit, endpoint, security and integration tests passed (`20 passed in 43.44s`), including checks that Redis unavailable/OOM responses fail closed before Gemini, Cohere, upload parsing or document embedding is called, and that the Lua invocation contains only the addressed user's bucket keys.
+
+The complete suite was then run with the same test Redis URL: **176 passed in 388.13s, 0 skipped**. The suite uses the real Redis integration test above; ordinary unit and endpoint regression tests use the documented in-memory test double.
+
+### Issue #3 quota semantics verification (December 4, 2026)
+
+The real Redis test now also checks a quota rejection's `Retry-After`, races 16 refunds for one request (exactly one succeeds), confirms a repeated refund returns zero, confirms the minute-rate charge remains, and verifies a quota key expires after its rolling window. Endpoint tests confirm successful answers retain quota and server failures on both `/ask` and `/ask-stream` refund only the 24-hour quota. Deterministic tests verify exact `Retry-After` values for exhausted minute and 24-hour buckets. Against the same dedicated Redis database 15, the targeted Redis and quota tests passed: **20 passed in 44.81s**. After adding a regression for Redis failure during a non-stream refund, the complete suite passed: **181 passed in 347.31s, 0 failed, 0 skipped**. A Redis outage after a quota charge can prevent its refund; that charge expires normally within the rolling 24-hour window.
+
+---
+
 ## ⚠️ Known Limitations
 
 - **Weaviate Cloud Sandbox Limits**: Free-tier Weaviate Cloud sandboxes restrict the number of active tenants (typically 3 active tenants) and expire after 14 days without an upgraded cluster plan.
 - **Synchronous Ingestion Pipeline**: PDF text extraction, chunking, and embedding generation currently execute synchronously during the ingestion request. Very large files or batch uploads may experience high response latency without an asynchronous task queue (e.g., Celery, RQ, or Cloud Tasks).
-- **Rate Limit Storage**: Ingestion rate limits are persisted using a file-backed JSON store (`rate_limits.json`). For horizontally scaled multi-worker or containerized deployments, a distributed database or memory store (such as Redis or Firestore) is recommended.
 - **In-Memory Query Vector Caching**: Frequently searched query vectors are cached in-process to optimize latency and quota usage, but cache contents reset upon application process restarts.
 
 ---

@@ -29,6 +29,10 @@ HYBRID_ALPHA = float(os.getenv("HYBRID_ALPHA", "0.50"))
 HYBRID_SCORE_THRESHOLD = float(os.getenv("HYBRID_SCORE_THRESHOLD", "0.0"))
 CHAT_MEMORY_WINDOW = int(os.getenv("CHAT_MEMORY_WINDOW", "6"))
 ENABLE_QUERY_REWRITING = os.getenv("ENABLE_QUERY_REWRITING", "true").strip().lower() in ("1", "true", "yes", "on")
+RATE_LIMIT_REDIS_URL = os.getenv("RATE_LIMIT_REDIS_URL", "redis://localhost:6379/0")
+RATE_LIMIT_REDIS_CONNECT_TIMEOUT = float(os.getenv("RATE_LIMIT_REDIS_CONNECT_TIMEOUT", "1.0"))
+RATE_LIMIT_REDIS_SOCKET_TIMEOUT = float(os.getenv("RATE_LIMIT_REDIS_SOCKET_TIMEOUT", "1.0"))
+RATE_LIMIT_REDIS_KEY_PREFIX = os.getenv("RATE_LIMIT_REDIS_KEY_PREFIX", "fullstack-rag:rate-limit").strip(":")
 
 
 

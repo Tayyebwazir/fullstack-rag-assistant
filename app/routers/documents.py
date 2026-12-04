@@ -11,6 +11,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from app.config import (
     BASE_DIR,
@@ -20,7 +21,6 @@ from app.config import (
     MAX_PDF_PAGES,
 )
 from app.services.rate_limiter import (
-    RATE_LIMIT_STORE,
     check_ingest_rate_limit,
     check_upload_rate_limit,
 )
@@ -138,7 +138,7 @@ async def upload_document(
     uid = user.get("uid")
 
     # Enforce per-user upload rate limit before reading/saving file or hitting Firestore
-    check_upload_rate_limit(uid)
+    await run_in_threadpool(check_upload_rate_limit, uid)
 
     ext, contents = await _validate_and_read_upload(file, "Uploaded file is empty.")
 

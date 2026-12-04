@@ -13,7 +13,7 @@ from app.schemas import QuestionRequest
 from app.services.auth import get_current_user
 from app.services.gemini_client import get_gemini_client
 from app.services.intent import is_conversational_or_greeting
-from app.services.rate_limiter import check_question_rate_limit
+from app.services.rate_limiter import check_question_rate_limit, refund_question_quota
 from app.services.rag_service import (
     answer_question,
     get_greeting_prompt,
@@ -49,7 +49,8 @@ def ask_question(
         )
 
     # Enforce shared per-user question rate limit & daily quota before any external API calls
-    check_question_rate_limit(auth["user"]["uid"])
+    uid = auth["user"]["uid"]
+    charge_id = check_question_rate_limit(uid)
 
     try:
         return answer_question(
@@ -62,6 +63,12 @@ def ask_question(
         )
     except Exception as exc:
         logger.error("Error answering question: %s", exc, exc_info=True)
+        if not isinstance(exc, HTTPException) or exc.status_code >= 500:
+            try:
+                refund_question_quota(uid, charge_id)
+            except HTTPException:
+                logger.error("Could not refund question quota after server failure", exc_info=True)
+                raise
         raise HTTPException(
             status_code=500,
             detail="Failed to process question due to an internal error.",
@@ -84,7 +91,8 @@ def ask_question_stream(
         return _sse_error_response(f"403 Forbidden - You are not authorized to access tenant '{request.tenant_id}'.")
 
     # Enforce shared per-user question rate limit & daily quota before streaming or calling external APIs
-    check_question_rate_limit(user.get("uid"))
+    uid = user.get("uid")
+    charge_id = check_question_rate_limit(uid)
 
     def event_generator():
         try:
@@ -92,7 +100,7 @@ def ask_question_stream(
                 question=request.question,
                 tenant_id=authorized_tenant,
                 source_filter=request.source_filter,
-                user_id=user.get("uid"),
+                user_id=uid,
                 conversation_id=request.conversation_id,
                 chat_history=request.chat_history,
             ):
@@ -100,6 +108,11 @@ def ask_question_stream(
 
         except Exception as err:
             logger.error("Error during streaming response: %s", err, exc_info=True)
+            if not isinstance(err, HTTPException) or err.status_code >= 500:
+                try:
+                    refund_question_quota(uid, charge_id)
+                except HTTPException:
+                    logger.error("Could not refund streamed question quota after server failure", exc_info=True)
             err_payload = json.dumps({
                 "type": "error",
                 "error": "An error occurred while generating the answer. Please try again.",
