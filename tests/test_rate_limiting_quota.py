@@ -288,6 +288,33 @@ class TestRateLimiterCore:
 
 
 class TestEndpointRateLimitIntegration:
+    def test_stream_429_is_json_before_sse_and_exposes_retry_after(self, monkeypatch):
+        from app.config import ALLOWED_ORIGINS
+
+        monkeypatch.setattr(rate_limiter, "QUESTION_RATE_LIMIT", 1)
+        user, record, tenant = _mock_auth_for("uid_stream_429")
+        app.dependency_overrides[get_current_user] = lambda: user
+        with (
+            patch("app.routers.chat.resolve_authorized_user", return_value=(record, tenant, None)),
+            patch("app.routers.chat.stream_answer_question", return_value=iter([{"type": "done"}])) as stream,
+        ):
+            with TestClient(app) as client:
+                first = client.post("/ask-stream", json={"question": "hello"})
+                rejected = client.post(
+                    "/ask-stream",
+                    json={"question": "hello"},
+                    headers={"Origin": ALLOWED_ORIGINS[0]},
+                )
+
+        assert first.status_code == 200
+        assert rejected.status_code == 429
+        assert rejected.headers["content-type"].startswith("application/json")
+        assert "Rate limit exceeded" in rejected.json()["detail"]
+        assert 0 < int(rejected.headers["retry-after"]) <= 60
+        assert rejected.headers["access-control-allow-origin"] == ALLOWED_ORIGINS[0]
+        assert "retry-after" in rejected.headers["access-control-expose-headers"].lower()
+        stream.assert_called_once()
+
     def test_question_server_failures_refund_only_quota_for_both_routes(self):
         user, record, tenant = _mock_auth_for("uid_refunds")
         app.dependency_overrides[get_current_user] = lambda: user

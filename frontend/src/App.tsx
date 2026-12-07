@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { auth, onAuthStateChanged, signOut, User } from './firebase';
 import { AuthPage } from './components/AuthPage';
+import { getRateLimitMessage } from './retryAfter';
 import {
   GraduationCap,
   MessageSquare,
@@ -489,7 +490,7 @@ export default function App() {
         const errorMsgText: ChatMessage = {
           id: String(Date.now() + 1),
           sender: 'ai',
-          text: `⚠️ **Error:** ${data.detail || 'Could not retrieve answer. Please make sure documents are uploaded and indexed.'}`,
+          text: `⚠️ **Error:** ${getRateLimitMessage(res, data.detail) || data.detail || 'Could not retrieve answer. Please make sure documents are uploaded and indexed.'}`,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         };
         updateConversationMessages(targetConvId, (prev) => [...prev, errorMsgText]);

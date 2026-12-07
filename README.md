@@ -221,6 +221,12 @@ The complete suite was then run with the same test Redis URL: **176 passed in 38
 
 The real Redis test now also checks a quota rejection's `Retry-After`, races 16 refunds for one request (exactly one succeeds), confirms a repeated refund returns zero, confirms the minute-rate charge remains, and verifies a quota key expires after its rolling window. Endpoint tests confirm successful answers retain quota and server failures on both `/ask` and `/ask-stream` refund only the 24-hour quota. Deterministic tests verify exact `Retry-After` values for exhausted minute and 24-hour buckets. Against the same dedicated Redis database 15, the targeted Redis and quota tests passed: **20 passed in 44.81s**. After adding a regression for Redis failure during a non-stream refund, the complete suite passed: **181 passed in 347.31s, 0 failed, 0 skipped**. A Redis outage after a quota charge can prevent its refund; that charge expires normally within the rolling 24-hour window.
 
+### Issue #4 HTTP 429 handling verification (December 7, 2026)
+
+The frontend currently sends chat questions to JSON `/ask`. On HTTP 429 it reads the exposed `Retry-After` seconds and shows the remaining minutes and seconds in the existing error message; the existing loading cleanup still runs. It does not use `/ask-stream`. The API exposes `Retry-After` through CORS for trusted origins. A backend regression test confirms that a rejected `/ask-stream` request returns HTTP 429 JSON with a positive `Retry-After` header before starting another SSE stream, and that CORS exposes the header.
+
+Verification commands and results: `npm test` in `frontend/`: **3 passed**; `npm run build`: **passed**; targeted backend 429/CORS tests: **3 passed in 14.20s**; complete offline backend suite: **181 passed, 1 skipped in 155.99s**. The skipped test is the opt-in real Redis multiprocess integration because `RATE_LIMIT_REDIS_TEST_URL` was unset. The previously used dedicated Redis test endpoint at `127.0.0.1:6380` timed out when checked on this date, including outside the sandbox. Frontend tests cover retry-message formatting and fallback behavior; a browser end-to-end UI test is not part of this run.
+
 ---
 
 ## ⚠️ Known Limitations
