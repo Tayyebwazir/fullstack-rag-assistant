@@ -28,6 +28,8 @@ SEARCH_MODE = os.getenv("SEARCH_MODE", "vector").strip().lower()
 HYBRID_ALPHA = float(os.getenv("HYBRID_ALPHA", "0.50"))
 HYBRID_SCORE_THRESHOLD = float(os.getenv("HYBRID_SCORE_THRESHOLD", "0.0"))
 CHAT_MEMORY_WINDOW = int(os.getenv("CHAT_MEMORY_WINDOW", "6"))
+CHAT_MEMORY_REDIS_URL = os.getenv("CHAT_MEMORY_REDIS_URL", "redis://localhost:6379/1")
+CHAT_MEMORY_TTL_SECONDS = int(os.getenv("CHAT_MEMORY_TTL_SECONDS", "86400"))
 ENABLE_QUERY_REWRITING = os.getenv("ENABLE_QUERY_REWRITING", "true").strip().lower() in ("1", "true", "yes", "on")
 
 

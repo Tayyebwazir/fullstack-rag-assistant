@@ -17,6 +17,7 @@ A full-stack multi-tenant Retrieval-Augmented Generation (RAG) assistant applica
   - JSON metadata export
 - **Re-ranking Pipeline**: Two-stage retrieval retrieving 20 candidates from Weaviate and reranking to the top 4 chunks using Cohere (`rerank-english-v3.0`) with distance threshold filtering.
 - **Real-Time Token Streaming**: Server-Sent Events (SSE) streaming answers word-by-word with immediate responsive feedback.
+- **Shared Chat Memory**: Short conversation history is stored in Redis and isolated by verified user, tenant, and conversation ID.
 - **Secure Authentication**: Firebase Auth on the frontend with server-side ID token verification via Google's public key endpoints (no local service account key required).
 - **Modern Responsive UI**: Dark-themed React + TypeScript UI built with Vite and Lucide icons.
 
@@ -32,6 +33,22 @@ A full-stack multi-tenant Retrieval-Augmented Generation (RAG) assistant applica
 ---
 
 ## 🚀 Getting Started
+
+### Chat Memory Redis Configuration
+
+Feature 4 chat memory uses Redis shared by backend workers. Configure `CHAT_MEMORY_REDIS_URL` and `CHAT_MEMORY_TTL_SECONDS` in `.env`; the defaults are `redis://localhost:6379/1` and `86400` seconds. For TLS Redis, use `rediss://`; the client verifies the certificate and hostname and uses bounded connection/read timeouts. There is no in-process fallback: Redis errors surface to the request rather than silently losing cross-worker conversation history. Each key is derived from a SHA-256 digest of `(verified UID, authorized tenant, conversation_id)`. Appending both messages, trimming to the existing `CHAT_MEMORY_WINDOW` (6 messages by default), and refreshing the expiry happen in one Lua operation. Successful generated turns are stored after generation completes.
+
+Run the opt-in multiprocess check against a dedicated Redis database (it creates and removes only keys derived from a unique test UID):
+
+```powershell
+$env:CHAT_MEMORY_REDIS_TEST_URL = "redis://localhost:6379/15"
+python -m pytest -q -m redis_integration tests/test_chat_memory_redis_integration.py
+Remove-Item Env:CHAT_MEMORY_REDIS_TEST_URL
+```
+
+### Issue #5 Verification Evidence (December 7, 2026)
+
+The real Redis test passed against Redis database 15: **1 passed in 15.15s**. Four independent spawned worker processes appended to one conversation; a fresh store instance read all eight messages (restart persistence), while alternate user and tenant keys returned no history. A one-second configured TTL removed the conversation key. The complete regression suite, run with the same Redis test URL, passed: **168 passed in 135.49s, 0 skipped**. Existing Feature 4 chat-memory and query-rewriting tests passed as part of that suite. No Firebase, tenant authorization, retrieval, or query-rewriting behavior was changed.
 
 ### 1. Clone the Repository
 ```bash
