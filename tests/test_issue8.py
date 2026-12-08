@@ -57,7 +57,7 @@ def test_shared_rag_pipeline():
         assert len(result["chunks"]) == 2
         assert len(result["sources"]) == 2
         assert "Transformer architecture uses self-attention." in result["context"]
-        assert "Question:\nWhat is transformer?" in result["prompt"]
+        assert '"original_user_question":"What is transformer?"' in result["prompt"]
         assert "[Document: test.pdf | Page: 1]" in result["context"]
         print("[PASS] Shared RAG pipeline verified with distance & rerank integration")
 

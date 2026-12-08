@@ -36,7 +36,7 @@ A full-stack multi-tenant Retrieval-Augmented Generation (RAG) assistant applica
 
 ### Chat Memory Redis Configuration
 
-Feature 4 chat memory uses Redis shared by backend workers. Configure `CHAT_MEMORY_REDIS_URL` and `CHAT_MEMORY_TTL_SECONDS` in `.env`; the defaults are `redis://localhost:6379/1` and `86400` seconds. For TLS Redis, use `rediss://`; the client verifies the certificate and hostname and uses bounded connection/read timeouts. There is no in-process fallback: Redis errors surface to the request rather than silently losing cross-worker conversation history. Each key is derived from a SHA-256 digest of `(verified UID, authorized tenant, conversation_id)`. Appending both messages, trimming to the existing `CHAT_MEMORY_WINDOW` (6 messages by default), and refreshing the expiry happen in one Lua operation. Successful generated turns are stored after generation completes.
+Feature 4 chat memory uses Redis shared by backend workers. Configure `CHAT_MEMORY_REDIS_URL`, `CHAT_MEMORY_REDIS_CONNECT_TIMEOUT`, `CHAT_MEMORY_REDIS_SOCKET_TIMEOUT`, `CHAT_MEMORY_TTL_SECONDS`, `CHAT_MEMORY_MAX_CONVERSATIONS_PER_USER`, and `CHAT_MEMORY_MAX_CONVERSATIONS_GLOBAL` in `.env`; defaults are `redis://localhost:6379/1`, 5 seconds, 5 seconds, `86400` seconds, `20`, and `10000`. `CHAT_MEMORY_REDIS_KEY_PREFIX` separates deployments and test namespaces. For TLS Redis, use `rediss://`; the client verifies the certificate and hostname. There is no in-process fallback: Redis errors surface to the request rather than silently losing cross-worker conversation history. Each conversation key is derived from a SHA-256 digest of `(verified UID, authorized tenant, conversation_id)`. Per-user capacity uses the verified UID across tenants; global capacity counts all conversations under the configured namespace. Appending both messages, trimming to the existing `CHAT_MEMORY_WINDOW` (6 messages by default), enforcing both active-conversation caps, and refreshing idle expiry happen atomically in Lua. Existing conversations remain writable at capacity; attempts to create new conversations beyond either cap raise `ConversationCapacityError`. Expired Redis conversation keys are removed by TTL, and their sorted-set capacity entries are pruned by the next atomic append before checking limits. Successful generated turns are stored after generation completes.
 
 Run the opt-in multiprocess check against a dedicated Redis database (it creates and removes only keys derived from a unique test UID):
 
@@ -48,7 +48,61 @@ Remove-Item Env:CHAT_MEMORY_REDIS_TEST_URL
 
 ### Issue #5 Verification Evidence (December 7, 2026)
 
-The real Redis test passed against Redis database 15: **1 passed in 15.15s**. Four independent spawned worker processes appended to one conversation; a fresh store instance read all eight messages (restart persistence), while alternate user and tenant keys returned no history. A one-second configured TTL removed the conversation key. The complete regression suite, run with the same Redis test URL, passed: **168 passed in 135.49s, 0 skipped**. Existing Feature 4 chat-memory and query-rewriting tests passed as part of that suite. No Firebase, tenant authorization, retrieval, or query-rewriting behavior was changed.
+The real Redis integration passed against Redis database 15: **1 passed in 28.61s**. Spawned worker processes verified shared conversation updates, a fresh store instance verified restart persistence, concurrent distinct-conversation creation accepted only the configured per-user/global capacities, and per-user capacity was enforced across two tenants. TTL expiry removed the Redis conversation key and its stale index entry was pruned so a new conversation could use the freed capacity. The complete regression suite with the integration enabled passed: **168 passed in 149.23s, 0 skipped**. Existing Feature 4 chat-memory and query-rewriting tests passed as part of that suite. No Firebase, tenant authorization, retrieval, or query-rewriting behavior was changed.
+
+### Issue #7 Client Chat History Validation (December 7, 2026)
+
+`QuestionRequest.chat_history` accepts only strict message objects with `role` equal to `user` or `assistant`, no extra fields, nonempty string content, at most `CHAT_HISTORY_MAX_CONTENT_LENGTH` characters per message, and at most `CHAT_HISTORY_MAX_MESSAGES` messages. Defaults are 2,000 characters and 12 messages; validation failures are FastAPI HTTP 422 responses. `_resolve_history` first reads Redis history for the verified UID, authorized tenant, and conversation ID. Nonempty Redis history always wins; client-supplied history is used only when trusted history is absent and is marked as untrusted context in the rewrite prompt. Redis read errors propagate and never cause client history to be used as a fallback.
+
+Verification (December 7, 2026): the configured local endpoint was verified against Docker container `troth-redis-1`, published on host port `6379`; `redis-cli ping` returned `PONG`, and Python connected successfully to DB 1. The real multiprocess integration used DB 15. Focused chat-memory tests passed (**18 passed in 22.62s**), and the complete suite with real Redis integration passed (**174 passed in 160.60s, 0 skipped**). Tests cover invalid roles/types/extra fields, count/content limits, Redis history precedence, failure without client fallback, and untrusted-history prompt marking.
+
+### Issue #8 Prompt Injection Boundaries (December 7, 2026)
+
+Query-rewrite history and the latest question are encoded together as compact JSON between explicit untrusted-input markers. The rewrite instructions explicitly treat every JSON string as data; delimiter-like content inside values is escaped by JSON serialization. Rewrite output is bounded and rejected if empty, oversized, contains control characters or code fences, or matches common instruction/role-injection patterns; rejected output falls back to the user's original question. The rewritten query is used for embedding, retrieval and reranking only. Final answer generation receives the original question and retrieved document context as JSON data under the document-grounding system instructions. Source objects and citation handling are unchanged.
+
+Verification (December 7, 2026): focused chat-memory and shared RAG tests passed (**28 passed in 13.68s**). The complete suite with the real Redis integration enabled against DB 15 passed (**180 passed in 178.95s, 0 skipped**). Added adversarial coverage for malicious history, injected boundary markers/newlines in history, document text and the original question, instruction-like or malformed rewrite output, and retrieval rewrite versus original-question preservation. Prompt-based systems can still be influenced by language model behavior despite these data boundaries and output checks; the rewrite validator catches malformed and known instruction-like output patterns but is not a semantic correctness classifier.
+
+### Issue #9 Avoiding Unnecessary Query Rewrites (December 8, 2026)
+
+Rewriting is skipped when there is no history or when a question appears standalone. The lightweight detector flags very short questions, clear follow-up phrases, and pronoun-dependent questions. Rewrite calls use configurable `QUERY_REWRITE_TIMEOUT_SECONDS` (default `5.0`) as the Gemini SDK HTTP request timeout, so timeout fallback does not leave a background executor thread. Rewrite uses a separate configurable `QUERY_REWRITE_MODEL` (default `gemini-3.5-flash-lite`); answer generation continues to use `GENERATION_MODEL`. Final answer generation receives the original question, and Issue #8 JSON boundaries, rewrite-output checks and document grounding remain in effect.
+
+Rewrite calls use the separate `QUERY_REWRITE_MODEL` setting (default `gemini-3.5-flash-lite`); answer generation continues to use `GENERATION_MODEL`. Both are configurable independently. Gemini returned 404 for `gemini-2.5-flash-lite` in this account, so the default was changed to `gemini-3.5-flash-lite` after a live call verified availability.
+
+Verification (December 8, 2026): Redis PING succeeded on port 6379 for application DB 1 and integration DB 15. Focused chat-memory/shared RAG tests passed (32 passed in 39.29s); the real Redis multiprocess integration passed (1 passed in 56.35s). The follow-up detector is heuristic and may miss unusual references or rewrite some short standalone questions.
+
+### Issue #10 Query Rewriting Evaluation (December 8, 2026)
+
+Added `eval_dataset_query_rewriting.json` with 20 follow-up questions, history, and gold `(source, page, chunk_index)` labels. Gold labels were checked against nonempty stored paper chunks in the existing authorized benchmark tenant `71ed3d1d-25a2-43f8-b3e3-3ea4e85a1a5b`. `evaluate_query_rewriting.py` verifies each label exists before running and performs read-only retrieval. Reproduce with `.venv\Scripts\python.exe evaluate_query_rewriting.py --tenant 71ed3d1d-25a2-43f8-b3e3-3ea4e85a1a5b` after loading `.env` credentials. Both runs used the same tenant, paper source filter, vector mode, distance threshold `0.30`, candidate retrieval count `20`, final top 4, and reranking OFF; only query rewriting changed. Each question cleared the embedding cache before timing.
+
+Live results (20 questions; single gold chunk per item):
+
+| Mode | Recall@1 | Recall@4 | Hit@4 | MRR | Changed queries |
+|---|---:|---:|---:|---:|---:|
+| Rewriting OFF | 20.0% (4/20) | 30.0% (6/20) | 30.0% (6/20) | 0.2417 | 0/20 |
+| Rewriting ON | 50.0% (10/20) | 75.0% (15/20) | 75.0% (15/20) | 0.6125 | 14/20 |
+
+Failed cases: OFF missed questions 1–3, 5–7, and 10–17; ON missed questions 6, 7, 13, 16, and 17. The ON run improved every reported retrieval metric on this small curated sample, but 6 of 20 follow-ups produced no changed query and 5 gold chunks still fell outside the top 4. These results are specific to this paper, tenant, dataset, model and retrieval configuration; they do not establish general performance. An initial run exposed that `gemini-2.5-flash-lite` was unavailable (Gemini 404); the rewrite model default was changed to `gemini-3.5-flash-lite` and the valid run used that model. The answer-generation model setting was not changed. The evaluator uses `rewritten` to mean that the query text changed; unchanged output is counted separately and may reflect a no-op response or safe fallback.
+
+The earlier full-suite attempt (168 passed, 8 failed, 8 errors) is historical and was affected by pytest temporary-volume exhaustion. The final rerun and per-test investigation are recorded below. The live evaluation was read-only and did not write any Weaviate objects.
+
+### Feature 4 Final Verification (December 8, 2026)
+
+Issue #7 now has route-level `/ask` tests that assert HTTP 422 for an invalid role, too many history messages, oversized message content and empty message content. They use an auth dependency override only to reach request validation; no rate-limit, Firebase, or retrieval operation is invoked.
+
+The WinError 112 was avoided without deleting files by directing pytest temporary data to a new directory on D: (4.4 GB free at the time); C: had insufficient temporary capacity. The test runs used explicit `--basetemp` paths. No existing pytest directories or project/user files were deleted.
+
+Verified results:
+
+- Reproduction command for the broad run (use a new, unused directory on a volume with free space; pytest replaces the selected basetemp directory): `.venv\\Scripts\\python.exe -m pytest -q -p no:cacheprovider --tb=short -k 'not test_run_chunking_comparison_uses_isolated_tenants_and_cleans_up' --basetemp D:\\feature4-pytest-regression-20261208-1611`.
+- Focused chat-memory, query-rewriting and prompt-injection tests: **36 passed**.
+- Redis multiprocess integration: **1 passed in 29.28s**, using the configured Redis endpoint on port `6379`, database `1`, and a unique test namespace. It verified shared history across spawned workers, restart persistence, TTL/capacity recovery and UID/tenant isolation; cleanup was restricted to keys under that namespace.
+- Previously reported evaluation tests: **6 passed** when rerun by node ID.
+- Previously reported rate-limit tests: **7 passed** when rerun by node ID.
+- Malformed evaluation dataset test: passed in the broad rerun. Cross-tenant access test passed as part of the broad rerun.
+- Broad regression suite: **186 passed, 1 skipped, 1 deselected in 129.68s**. The skipped integration-test collection item had no `CHAT_MEMORY_REDIS_TEST_URL` exported; the real integration was run separately using the configured `CHAT_MEMORY_REDIS_URL`. The one deselected test, `test_run_chunking_comparison_uses_isolated_tenants_and_cleans_up`, writes and cleans up Weaviate tenant objects, so it was excluded to avoid live data mutation. It remains unverified in this final run.
+- `git diff --check`: passed.
+
+Thus, the earlier eight evaluation/rate-limit/cross-tenant failures and eight temp-fixture errors did not reproduce in the isolated reruns: the evaluation tests passed, all seven rate-limit tests passed, the cross-tenant test passed, and pytest temp fixtures worked on D:. The chunking tenant-mutation test is the sole deliberate exclusion. No Feature 4 implementation changes were made in response to failures outside its scope.
 
 ### 1. Clone the Repository
 ```bash
